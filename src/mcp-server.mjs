@@ -674,8 +674,8 @@ export function startStdioServer(options = {}) {
     rawBuffer = rawBuffer.length === 0 ? buf : Buffer.concat([rawBuffer, buf]);
     drain();
   });
-  process.stdin.on('end', shutdown);
-  process.stdin.on('close', shutdown);
+  // On normal EOF Node exits after queued stdout writes have drained. Calling
+  // process.exit() here would truncate large dashboard or HTML responses.
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
   process.stdin.resume();

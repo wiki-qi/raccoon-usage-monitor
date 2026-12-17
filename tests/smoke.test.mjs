@@ -875,3 +875,27 @@ test('prefers current desktop log, retains only matching legacy archive entries 
   assert.match(s.diagnostics.sources.find(r=>r.key==='trace').detail,/归档 1$/);
   assert.equal(fs.readFileSync(path.join(fresh,'trace-archive.json'),'utf8'),content);
 });
+
+test('stdio flushes all large frames after input EOF even with a slow reader', async () => {
+  const child = spawn(process.execPath, [MCP_SERVER_PATH], { stdio:['pipe','pipe','pipe'] });
+  const exit = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  const requests = Array.from({ length:8 }, (_, id) => JSON.stringify({
+    jsonrpc:'2.0', id, method:'resources/read', params:{ uri:PANEL_RESOURCE_URI },
+  }));
+  child.stdin.end(requests.join('\n') + '\n');
+  // Hold the reader so the process hits pipe backpressure before its EOF handler.
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const chunks = [];
+  for await (const chunk of child.stdout) chunks.push(chunk);
+  assert.equal(await exit, 0);
+  const lines = Buffer.concat(chunks).toString().trimEnd().split('\n');
+  assert.equal(lines.length, requests.length);
+  for (const [id,line] of lines.entries()) {
+    const response = JSON.parse(line);
+    assert.equal(response.id,id);
+    assert.match(response.result.contents[0].text, /<\/html>\s*$/);
+  }
+});

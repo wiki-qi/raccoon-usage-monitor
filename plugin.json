@@ -1,0 +1,38 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "raccoon-usage-monitor",
+  "version": "1.6.3",
+  "description": "Monitor Box-Agent generation speed (tok/s), TTFT latency, prompt cache hit rate, context window breakdown, session history, and compute points usage via MCP Apps.",
+  "author": {
+    "name": "Raccoon Desktop Team"
+  },
+  "license": "MIT",
+  "extensions": {
+    "com.raccoon": {
+      "conversationHeader": {
+        "icon": "Activity",
+        "title": "用量监控",
+        "content": "当前模型  {{model}}\u2028缓存命中率  {{cacheHitRate}}\u2028平均输出  {{tokensPerSecond}}\u2028最近一轮 · 点击查看 4 栏监控面板",
+        "resourceUri": "ui://raccoon-usage-monitor/panel.html",
+        "tool": "usage_monitor_refresh",
+        "badgeTool": "get_usage_pill",
+        "width": 540,
+        "height": 600,
+        "locales": {
+          "zh-TW": {
+            "title": "用量監控",
+            "content": "目前模型  {{model}}\u2028快取命中率  {{cacheHitRate}}\u2028平均輸出  {{tokensPerSecond}}\u2028最近一輪 · 點擊展開完整監控面板"
+          },
+          "en": {
+            "title": "Usage Monitor",
+            "content": "Current model  {{model}}\u2028Cache hit rate  {{cacheHitRate}}\u2028Avg. output  {{tokensPerSecond}}\u2028Last turn · Click for 4-tab monitor"
+          },
+          "ja": {
+            "title": "使用量モニター",
+            "content": "現在のモデル  {{model}}\u2028キャッシュ命中率  {{cacheHitRate}}\u2028平均出力  {{tokensPerSecond}}\u2028直近の応答 · クリックで詳細パネルを表示"
+          }
+        }
+      }
+    }
+  }
+}

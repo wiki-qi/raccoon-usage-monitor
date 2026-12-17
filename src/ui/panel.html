@@ -1,0 +1,2283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小浣熊用量监控</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f7f8fa;
+      --surface-2: #ffffff;
+      --hover: #f1f4f9;
+      --active-row: rgba(59, 130, 246, 0.11);
+      --border: #e5e7eb;
+      --border-soft: #eef0f4;
+      --text: #111827;
+      --text-2: #4b5563;
+      --text-3: #9ca3af;
+      --accent: #6366f1;
+      --accent-soft: rgba(99, 102, 241, 0.12);
+      --blue: #2563eb;
+      --blue-soft: rgba(37, 99, 235, 0.1);
+      --green: #059669;
+      --green-soft: rgba(16, 185, 129, 0.12);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.12);
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --popover-shadow: 0 10px 26px rgba(15, 23, 42, 0.14);
+      --radius: 10px;
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+      --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    }
+    html[data-theme="dark"] {
+      --bg: #14151a;
+      --surface: #1b1d24;
+      --surface-2: #20232c;
+      --hover: #252834;
+      --active-row: rgba(96, 165, 250, 0.15);
+      --border: #2a2d38;
+      --border-soft: #232630;
+      --text: #f3f4f6;
+      --text-2: #9ca3af;
+      --text-3: #6b7280;
+      --accent: #818cf8;
+      --accent-soft: rgba(129, 140, 248, 0.16);
+      --blue: #60a5fa;
+      --blue-soft: rgba(96, 165, 250, 0.16);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --popover-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 12px;
+      line-height: 1.4;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      background: var(--bg);
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 12px 8px;
+      border-bottom: 1px solid var(--border-soft);
+      background: var(--bg);
+      flex-shrink: 0;
+    }
+    .session-select {
+      flex: 1;
+      min-width: 0;
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+    }
+    .session-select:focus { border-color: var(--accent); }
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: var(--green-soft);
+      color: var(--green);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .live-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+    .icon-btn {
+      width: 26px;
+      height: 26px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--text-2);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.12s, color 0.12s;
+    }
+    .icon-btn:hover { background: var(--accent-soft); color: var(--accent); }
+    .icon-btn.spinning svg { animation: spin 0.8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 2px;
+      padding: 6px 12px 0;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      flex-shrink: 0;
+    }
+    .tab-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 6px 4px 8px;
+      border: none;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--text-2);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.12s, border-color 0.12s;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active {
+      color: var(--text);
+      font-weight: 600;
+      border-bottom-color: var(--accent);
+    }
+    .tab-btn svg { width: 13px; height: 13px; flex-shrink: 0; }
+
+    .main {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .pane { display: none; flex-direction: column; gap: 9px; min-height: 0; }
+    .pane.active { display: flex; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 7px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 8px 9px;
+      box-shadow: var(--shadow);
+      min-width: 0;
+    }
+    .kpi-label {
+      font-size: 10.5px;
+      color: var(--text-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .kpi-value {
+      margin-top: 3px;
+      font-size: 15.5px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .kpi-unit {
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--text-2);
+      margin-left: 2px;
+    }
+    .kpi-sub {
+      margin-top: 1px;
+      font-size: 10px;
+      color: var(--text-3);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }
+    .val-green { color: var(--green); }
+    .val-accent { color: var(--accent); }
+    .val-amber { color: var(--amber); }
+    .val-blue { color: var(--blue); }
+    .val-red { color: var(--red); }
+    .val-muted { color: var(--text-3); }
+
+    .strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      padding: 7px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+    }
+    .strip-item { min-width: 0; }
+    .strip-k { font-size: 10px; color: var(--text-3); }
+    .strip-v { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 10px 11px;
+      box-shadow: var(--shadow);
+    }
+    .card-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .card-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .card-sub {
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-2);
+    }
+
+    .ctx-bar {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+      display: flex;
+      gap: 1px;
+      margin-bottom: 9px;
+    }
+    .ctx-seg { height: 100%; transition: width 0.2s ease; }
+
+    .legend-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 5px 12px;
+    }
+    .legend-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+    .legend-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      color: var(--text-2);
+      font-size: 11px;
+    }
+    .swatch {
+      width: 7px;
+      height: 7px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+    .legend-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .legend-val {
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      flex-shrink: 0;
+    }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-2);
+      font-size: 10.5px;
+      font-family: var(--mono);
+    }
+    .chip b { color: var(--text); font-weight: 600; }
+    .chip.skill { border-color: var(--accent-soft); background: var(--accent-soft); color: var(--accent); }
+    .chip.mcp { border-color: var(--blue-soft); background: var(--blue-soft); color: var(--blue); }
+    .chip.ok { border-color: var(--green-soft); background: var(--green-soft); color: var(--green); }
+    .chip.err { border-color: var(--red-soft); background: var(--red-soft); color: var(--red); }
+
+    .badge-kind {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .bk-main { background: var(--blue-soft); color: var(--blue); }
+    .bk-bg { background: var(--accent-soft); color: var(--accent); }
+    .bk-error { background: var(--red-soft); color: var(--red); }
+
+    .pill-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+    .pills { display: inline-flex; gap: 3px; background: var(--surface); padding: 2px; border-radius: 8px; border: 1px solid var(--border-soft); flex-wrap: wrap; }
+    .pill {
+      border: none;
+      background: transparent;
+      color: var(--text-2);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .pill:hover { color: var(--text); }
+    .pill.active { background: var(--surface-2); color: var(--text); font-weight: 600; box-shadow: var(--shadow); }
+    .pill.chip-pill { border: 1px solid var(--border-soft); background: var(--surface); padding: 3px 7px; font-size: 10.5px; }
+    .pill.chip-pill.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-soft); box-shadow: none; }
+
+    .chart-wrap { width: 100%; height: 96px; }
+    .rank-list { display: flex; flex-direction: column; gap: 7px; }
+    .rank-row { display: flex; flex-direction: column; gap: 3px; }
+    .rank-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; }
+    .rank-name { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rank-meta { color: var(--text-2); font-variant-numeric: tabular-nums; flex-shrink: 0; font-size: 10.5px; }
+    .rank-track { height: 5px; border-radius: 999px; background: var(--border); overflow: hidden; }
+    .rank-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+
+    .steps-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .steps-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      position: relative;
+    }
+    .model-filter-select {
+      height: 26px;
+      max-width: 140px;
+      padding: 0 7px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+    }
+    .model-filter-select:focus { border-color: var(--accent); }
+
+    .action-popover {
+      position: absolute;
+      top: 30px;
+      right: 0;
+      min-width: 146px;
+      padding: 4px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      box-shadow: var(--popover-shadow);
+      z-index: 30;
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .action-popover.open { display: flex; }
+    .action-item {
+      border: none;
+      background: transparent;
+      color: var(--text);
+      text-align: left;
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .action-item:hover { background: var(--hover); }
+
+    .subpane { display: none; flex-direction: column; gap: 8px; }
+    .subpane.active { display: flex; }
+
+    .table-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+    .data-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      font-variant-numeric: tabular-nums;
+    }
+    .data-table th {
+      padding: 6px 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-2);
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      text-align: right;
+      user-select: none;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .data-table th.left, .data-table td.left { text-align: left; }
+    .data-table th:hover { color: var(--text); }
+    .data-table th.sorted { color: var(--accent); }
+
+    .data-table td {
+      padding: 6px 5px;
+      font-size: 11.5px;
+      border-bottom: 1px solid var(--border-soft);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: right;
+      vertical-align: middle;
+    }
+    .data-table tr.main-row { cursor: pointer; transition: background 0.1s; }
+    .data-table tr.main-row:hover { background: var(--hover); }
+    .data-table tr.main-row.expanded { background: var(--active-row); }
+
+    .chev {
+      display: inline-block;
+      width: 12px;
+      color: var(--text-3);
+      font-family: var(--mono);
+      font-size: 10px;
+      text-align: center;
+      margin-right: 2px;
+    }
+    .turn-num {
+      font-weight: 600;
+      color: var(--blue);
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .prompt-cell {
+      color: var(--text);
+      font-size: 11.5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      display: block;
+    }
+    .sub-detail-cell {
+      padding: 0 !important;
+      background: var(--surface);
+      text-align: left !important;
+      white-space: normal !important;
+    }
+    .turn-steps-wrap {
+      padding: 6px 8px 8px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .mini-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .mini-table th {
+      color: var(--text-3);
+      font-weight: 500;
+      padding: 3px 4px;
+      border-bottom: 1px solid var(--border);
+      text-align: right;
+      background: transparent;
+      cursor: default;
+    }
+    .mini-table th.left, .mini-table td.left { text-align: left; }
+    .mini-table td {
+      padding: 4px 4px;
+      border-bottom: 1px solid var(--border-soft);
+      text-align: right;
+      color: var(--text-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mini-table tr:last-child td { border-bottom: none; }
+
+    .step-drawer {
+      padding: 7px 9px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--text-2);
+    }
+    .drawer-kv {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px 8px;
+      font-variant-numeric: tabular-nums;
+    }
+    .drawer-kv span b { color: var(--text); font-weight: 600; }
+
+    .filter-bar { display: flex; flex-direction: column; gap: 6px; }
+    .search-input {
+      width: 100%;
+      height: 28px;
+      padding: 0 9px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 11.5px;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--accent); }
+
+    .model-cards { display: flex; flex-direction: column; gap: 7px; }
+    .model-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .model-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .model-card-name {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--accent);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .model-card-cost {
+      font-size: 12px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      flex-shrink: 0;
+    }
+    .model-card-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px 6px;
+      font-size: 10.5px;
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .model-card-grid b { color: var(--text); font-weight: 600; }
+
+    .diag-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .diag-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .diag-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .diag-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .diag-dot.on { background: var(--green); }
+    .diag-dot.off { background: var(--text-3); }
+    .diag-detail {
+      font-size: 10.5px;
+      color: var(--text-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ctrl-group { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .ctrl-label { font-size: 11.5px; font-weight: 500; color: var(--text); }
+    .ctrl-hint { font-size: 10.5px; color: var(--text-2); }
+    .btn-primary {
+      height: 28px;
+      padding: 0 11px;
+      border: 1px solid var(--accent);
+      border-radius: 7px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary:hover { opacity: 0.92; }
+    .report-pre {
+      margin-top: 8px;
+      padding: 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-2);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      white-space: pre-wrap;
+      max-height: 150px;
+      overflow-y: auto;
+      line-height: 1.45;
+    }
+    .empty { padding: 20px 10px; text-align: center; color: var(--text-3); font-size: 11.5px; }
+    .footer-meta {
+      padding: 5px 12px 7px;
+      border-top: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: var(--text-3);
+      flex-shrink: 0;
+    }
+    .toast {
+      position: fixed;
+      bottom: 34px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--text);
+      color: var(--bg);
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s;
+      z-index: 50;
+    }
+    .toast.show { opacity: 0.94; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <select id="sessionSelect" class="session-select" aria-label="选择会话"></select>
+    <span class="live-pill"><span class="live-dot"></span><span id="liveText">监控中</span></span>
+    <button id="refreshBtn" class="icon-btn" type="button" title="刷新数据" aria-label="刷新数据">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    </button>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="realtime" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+      <span>实时监控</span>
+    </button>
+    <button class="tab-btn" data-tab="stats" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 16v-5"/><path d="M12 16V7"/><path d="M17 16v-9"/></svg>
+      <span>用量统计</span>
+    </button>
+    <button class="tab-btn" data-tab="steps" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10"/><path d="M7 13h10"/><path d="M7 17h6"/></svg>
+      <span id="stepsTabLabel">调用明细</span>
+    </button>
+    <button class="tab-btn" data-tab="control" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M2 14h4"/><path d="M10 8h4"/><path d="M18 16h4"/></svg>
+      <span>控制中心</span>
+    </button>
+  </nav>
+
+  <main class="main">
+    <section id="pane-realtime" class="pane active">
+      <div id="kpiGrid" class="kpi-grid"></div>
+      <div id="secondaryStrip" class="strip"></div>
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">上下文窗口</span>
+          <span id="ctxHeaderText" class="card-sub">—</span>
+        </div>
+        <div id="ctxBar" class="ctx-bar"></div>
+        <div id="ctxLegend" class="legend-grid"></div>
+      </div>
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">工具、技能与运行环境</span>
+          <span id="toolsMetaText" class="card-sub">—</span>
+        </div>
+        <div id="toolsChips" class="chips"></div>
+      </div>
+    </section>
+
+    <section id="pane-stats" class="pane">
+      <div class="pill-row">
+        <div id="rangePills" class="pills">
+          <button class="pill" data-range="today" type="button">今天</button>
+          <button class="pill active" data-range="7d" type="button">7 天</button>
+          <button class="pill" data-range="30d" type="button">30 天</button>
+          <button class="pill" data-range="all" type="button">全部</button>
+        </div>
+        <span id="statsModelBadge" class="card-sub"></span>
+      </div>
+      <div id="statsKpiGrid" class="kpi-grid"></div>
+      <div class="card">
+        <div class="card-hd">
+          <span class="card-title">每日 Token 趋势</span>
+          <span id="trendSubText" class="card-sub">—</span>
+        </div>
+        <div id="dailyChart" class="chart-wrap"></div>
+      </div>
+      <div class="card">
+        <div class="card-hd">
+          <div id="rankPills" class="pills">
+            <button class="pill active" data-rank="model" type="button">模型排行</button>
+            <button class="pill" data-rank="workspace" type="button">工作区</button>
+            <button class="pill" data-rank="session" type="button">会话</button>
+            <button class="pill" data-rank="tool" type="button">工具</button>
+          </div>
+          <span id="rankSubText" class="card-sub">按总 Token</span>
+        </div>
+        <div id="rankList" class="rank-list"></div>
+      </div>
+    </section>
+
+    <section id="pane-steps" class="pane">
+      <div class="steps-topbar">
+        <div id="stepsSubTabs" class="pills">
+          <button class="pill active" data-subtab="turns" type="button">按轮</button>
+          <button class="pill" data-subtab="calls" type="button" id="subTabCallsBtn">底层调用 (0)</button>
+          <button class="pill" data-subtab="tools" type="button" id="subTabToolsBtn">工具 (0)</button>
+          <button class="pill" data-subtab="summary" type="button">总汇总</button>
+        </div>
+        <div class="steps-right">
+          <select id="stepsModelFilter" class="model-filter-select" aria-label="按模型筛选">
+            <option value="__all__">全部模型</option>
+          </select>
+          <button id="stepsMenuBtn" class="icon-btn" type="button" title="导出与操作" aria-label="更多操作">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+          </button>
+          <div id="stepsActionMenu" class="action-popover" role="menu">
+            <button class="action-item" data-action="copy_md" type="button">复制明细 Markdown</button>
+            <button class="action-item" data-action="export_csv" type="button">导出明细 CSV</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="subpane-turns" class="subpane active">
+        <div class="table-card">
+          <table class="data-table" id="turnsTable">
+            <colgroup>
+              <col style="width:52px" />
+              <col />
+              <col style="width:36px" />
+              <col style="width:52px" />
+              <col style="width:56px" />
+              <col style="width:48px" />
+              <col style="width:56px" />
+            </colgroup>
+            <thead id="turnsThead"></thead>
+            <tbody id="turnsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subpane-calls" class="subpane">
+        <div class="filter-bar">
+          <input id="stepSearch" class="search-input" type="search" placeholder="搜索模型、调用类型、工具名或结束原因..." />
+          <div class="pill-row">
+            <div id="stepFilters" style="display:flex;flex-wrap:wrap;gap:4px;"></div>
+            <span id="stepFilterCount" class="card-sub">0 条</span>
+          </div>
+        </div>
+        <div class="table-card">
+          <table class="data-table" id="callsTable">
+            <colgroup>
+              <col style="width:72px" />
+              <col />
+              <col style="width:48px" />
+              <col style="width:46px" />
+              <col style="width:46px" />
+              <col style="width:46px" />
+              <col style="width:48px" />
+              <col style="width:52px" />
+            </colgroup>
+            <thead id="callsThead"></thead>
+            <tbody id="callsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subpane-tools" class="subpane">
+        <div class="table-card">
+          <table class="data-table" id="toolsTable">
+            <colgroup>
+              <col />
+              <col style="width:66px" />
+              <col style="width:54px" />
+              <col style="width:54px" />
+              <col style="width:52px" />
+            </colgroup>
+            <thead id="toolsThead"></thead>
+            <tbody id="toolsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subpane-summary" class="subpane">
+        <div class="card">
+          <div class="card-hd">
+            <span class="card-title">单步走势分析</span>
+            <div id="summaryMetricPills" class="pills">
+              <button class="pill active" data-metric="context" type="button">上下文</button>
+              <button class="pill" data-metric="speed" type="button">速度</button>
+              <button class="pill" data-metric="ttfb" type="button">TTFT</button>
+              <button class="pill" data-metric="duration" type="button">耗时</button>
+              <button class="pill" data-metric="output" type="button">输出</button>
+            </div>
+          </div>
+          <div id="summaryChartSub" class="card-sub" style="margin-bottom:6px;">—</div>
+          <div id="summaryStepChart" class="chart-wrap"></div>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <span class="card-title">本会话模型分解</span>
+            <span id="summaryModelCount" class="card-sub">—</span>
+          </div>
+          <div id="summaryModelList" class="model-cards"></div>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <span class="card-title">工具 &amp; Skill 频次</span>
+            <span id="summaryToolsMeta" class="card-sub">—</span>
+          </div>
+          <div id="summaryToolsChips" class="chips"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="pane-control" class="pane">
+      <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="ctrl-group">
+          <div>
+            <div class="ctrl-label">算力点数账本</div>
+            <div class="ctrl-hint">只读读取客户端本地算力点数余额与历史会话消耗</div>
+          </div>
+          <span id="pointsLedgerSummary" style="font-size:11.5px;font-weight:600;color:var(--text);">—</span>
+        </div>
+        <div class="ctrl-group">
+          <div>
+            <div class="ctrl-label">自动轮询刷新</div>
+            <div class="ctrl-hint">仅读取本地日志与数据库，不消耗模型配额</div>
+          </div>
+          <div id="pollPills" class="pills">
+            <button class="pill" data-poll="0" type="button">关闭</button>
+            <button class="pill active" data-poll="5000" type="button">5s</button>
+            <button class="pill" data-poll="15000" type="button">15s</button>
+            <button class="pill" data-poll="30000" type="button">30s</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-hd" style="margin-bottom:4px;">
+          <span class="card-title">6 路只读数据源诊断</span>
+          <span id="diagSummaryText" class="card-sub">—</span>
+        </div>
+        <div id="diagGrid" class="diag-grid"></div>
+      </div>
+      <div class="card">
+        <div class="card-hd" style="margin-bottom:4px;">
+          <span class="card-title">Markdown 汇总导出</span>
+          <button id="copyReportBtn" class="btn-primary" type="button">复制报告</button>
+        </div>
+        <div id="copyStatus" class="ctrl-hint">一键复制当前区间与模型统计报告</div>
+        <pre id="reportPre" class="report-pre">暂无数据</pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer-meta">
+    <span id="activeModelFoot">—</span>
+    <span id="updatedFoot">—</span>
+  </footer>
+</div>
+<div id="toast" class="toast" role="status"></div>
+
+<script>
+(() => {
+  const PROTOCOL_VERSION = '2026-01-26';
+  const CACHE_MISSING_TIP = '该记录所在日志未上报缓存字段';
+
+  const state = {
+    tab: 'realtime',
+    range: '7d',
+    rankKind: 'model',
+    stepsSubTab: 'turns',
+    stepModelFilter: '__all__',
+    turnSortKey: 'turn',
+    turnSortDir: 'desc',
+    callSortKey: 'time',
+    callSortDir: 'desc',
+    toolSortKey: 'time',
+    toolSortDir: 'desc',
+    stepFilter: 'all',
+    stepQuery: '',
+    summaryMetric: 'context',
+    expandedTurns: new Set(),
+    expandedCalls: new Set(),
+    pollMs: 5000,
+    sessionId: '',
+    snapshot: null,
+    loading: false,
+  };
+
+  let rpcSeq = 1;
+  const pending = new Map();
+  let pollTimer = null;
+  let toastTimer = null;
+
+  function showToast(text) {
+    const el = document.getElementById('toast');
+    el.textContent = text;
+    el.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light';
+  }
+
+  function postJsonRpc(payload) {
+    window.parent.postMessage(payload, '*');
+  }
+
+  function rpcRequest(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = rpcSeq++;
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) reject(new Error('Request timeout'));
+      }, 15000);
+      pending.set(id, { resolve, reject, timer });
+      postJsonRpc({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) entry.reject(new Error(msg.error.message || 'RPC error'));
+      else entry.resolve(msg.result);
+      return;
+    }
+    if (msg.method === 'ui/notifications/host-context-changed') {
+      if (msg.params?.theme) applyTheme(msg.params.theme);
+    } else if (msg.method === 'ui/notifications/tool-input') {
+      const args = msg.params?.arguments;
+      if (args && typeof args === 'object') {
+        if (typeof args.range === 'string') state.range = args.range;
+        if (typeof args.sessionId === 'string' && args.sessionId) state.sessionId = args.sessionId;
+      }
+    } else if (msg.method === 'ui/notifications/tool-result') {
+      const sc = msg.params?.structuredContent;
+      if (sc && typeof sc === 'object' && sc.overview) {
+        state.snapshot = sc;
+        if (!state.sessionId && sc.selectedSession?.id) {
+          state.sessionId = sc.selectedSession.id;
+        }
+        render();
+      }
+    }
+  });
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function fmtTok(n) {
+    const v = Number(n) || 0;
+    const abs = Math.abs(v);
+    if (abs >= 1_000_000) return (v / 1_000_000).toFixed(2) + 'M';
+    if (abs >= 1_000) return (v / 1_000).toFixed(1) + 'k';
+    return String(Math.round(v));
+  }
+
+  function fmtDelta(n) {
+    const v = Number(n) || 0;
+    if (v === 0) return '0';
+    return (v > 0 ? '+' : '-') + fmtTok(Math.abs(v));
+  }
+
+  function fmtPts(v) {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+    const n = Number(v);
+    if (n <= 0) return '0 点';
+    const text = Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, '');
+    return `${text} 点`;
+  }
+
+  function fmtSec(ms) {
+    const v = Number(ms) || 0;
+    if (v <= 0) return '—';
+    return (v / 1000).toFixed(v >= 10000 ? 1 : 2);
+  }
+
+  function fmtDuration(ms) {
+    const v = Number(ms) || 0;
+    if (v <= 0) return '—';
+    const sec = v / 1000;
+    if (sec >= 60) {
+      const m = Math.floor(sec / 60);
+      const s = Math.floor(sec % 60);
+      return `${m}m${String(s).padStart(2, '0')}s`;
+    }
+    return `${sec.toFixed(1)}s`;
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    const p = (x) => String(x).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  function fmtCache(val) {
+    if (val === null || val === undefined) {
+      return { text: '—', cls: 'val-muted', title: CACHE_MISSING_TIP };
+    }
+    const pct = Number(val) || 0;
+    const cls = pct >= 70 ? 'val-green' : pct >= 30 ? 'val-amber' : 'val-red';
+    return { text: `${pct}%`, cls, title: `缓存命中率 ${pct}%` };
+  }
+
+  function shortModel(name) {
+    const s = String(name || 'unknown').replace(/^sn-/, '');
+    return s.length > 20 ? s.slice(0, 19) + '…' : s;
+  }
+
+  async function refreshData() {
+    if (state.loading) return;
+    state.loading = true;
+    const btn = document.getElementById('refreshBtn');
+    btn.classList.add('spinning');
+    try {
+      const res = await rpcRequest('tools/call', {
+        name: 'usage_monitor_refresh',
+        arguments: {
+          range: state.range,
+          ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+        },
+      });
+      const sc = res?.structuredContent;
+      if (sc && sc.overview) {
+        state.snapshot = sc;
+        if (!state.sessionId && sc.selectedSession?.id) {
+          state.sessionId = sc.selectedSession.id;
+        }
+        render();
+      }
+    } catch {
+      document.getElementById('liveText').textContent = '刷新失败';
+    } finally {
+      state.loading = false;
+      btn.classList.remove('spinning');
+    }
+  }
+
+  function renderTopBar(snap) {
+    const sel = document.getElementById('sessionSelect');
+    const sessions = snap.sessions || [];
+    const curId = snap.selectedSession?.id || snap.requestedSessionId || state.sessionId;
+    const hasCur = Boolean(
+      curId && sessions.some((s) => s.id === curId || s.acpSessionId === curId || s.hash === curId),
+    );
+    const opts = [];
+    if (curId && !hasCur) {
+      const placeholder = snap.selectedSession?.title || '当前会话 (暂无落盘记录)';
+      opts.push(`<option value="${esc(curId)}" selected>${esc(placeholder)}</option>`);
+    }
+    for (const s of sessions) {
+      const title = s.title || s.workspaceName || s.hash;
+      const label = s.workspaceName && s.title && s.workspaceName !== s.title
+        ? `${title} (${s.workspaceName})`
+        : title;
+      const selected =
+        s.id === curId || s.acpSessionId === curId || s.hash === curId ? 'selected' : '';
+      const tokStr = s.totalTokens > 0 ? ` · ${fmtTok(s.totalTokens)}` : '';
+      opts.push(`<option value="${esc(s.id)}" ${selected}>${esc(label)}${tokStr}</option>`);
+    }
+    sel.innerHTML = opts.length ? opts.join('') : '<option value="">暂无本地会话记录</option>';
+    document.getElementById('liveText').textContent = '监控中';
+    const callsCount = Math.max(
+      snap.selectedSession?.traceCallCount ?? 0,
+      snap.selectedSession?.stepCount ?? snap.selectedSession?.steps?.length ?? 0,
+    );
+    document.getElementById('stepsTabLabel').textContent = `调用明细 (${callsCount})`;
+    document.getElementById('activeModelFoot').textContent =
+      `模型: ${snap.overview?.modelLabel || snap.overview?.activeModel || 'N/A'}`;
+    document.getElementById('updatedFoot').textContent = `更新于 ${fmtTime(snap.generatedAt)}`;
+  }
+
+  function renderRealtime(snap) {
+    const o = snap.overview || {};
+    const sess = snap.selectedSession;
+    const hasTtfb = o.lastTtfbMs !== null && o.lastTtfbMs !== undefined;
+    const latencyVal = hasTtfb ? fmtSec(o.lastTtfbMs) : fmtSec(o.lastDurationMs);
+    const cache = fmtCache(o.sessionCacheHitPct);
+
+    document.getElementById('kpiGrid').innerHTML = [
+      {
+        label: hasTtfb ? '输出速度(扣TTFT)' : '输出速度',
+        val: o.lastTokPerSec > 0 ? o.lastTokPerSec : '—',
+        unit: o.lastTokPerSec > 0 ? 't/s' : '',
+        cls: 'val-green',
+        sub: o.sessionAvgTokPerSec > 0 ? `均速 ${o.sessionAvgTokPerSec} t/s` : '',
+      },
+      {
+        label: hasTtfb ? '首字延迟 TTFT' : '最近耗时',
+        val: latencyVal,
+        unit: latencyVal !== '—' ? 's' : '',
+        cls: (hasTtfb && o.lastTtfbMs > 5000) ? 'val-amber' : '',
+        sub: o.lastDurationMs > 0 ? `总耗时 ${fmtSec(o.lastDurationMs)}s` : '',
+      },
+      {
+        label: '缓存命中率',
+        val: cache.text,
+        unit: '',
+        cls: cache.cls,
+        title: cache.title,
+        sub: o.sessionCacheReported ? `命中 ${fmtTok(o.sessionCachedTokens)}` : '历史未记录',
+      },
+      {
+        label: '消耗点数',
+        val: o.sessionPoints > 0 ? `${o.sessionPoints}` : '0',
+        unit: '点',
+        cls: o.sessionPoints > 0 ? 'val-accent' : '',
+        title: o.sessionPointsExact ? '来源：客户端计费接口（与标题栏一致）' : '来源：本地余额差值估算',
+        sub: o.availablePoints !== null && o.availablePoints !== undefined
+          ? `余额 ${o.availablePoints} 点`
+          : `${o.sessionTurns || 0}轮 / ${o.sessionToolCalls || 0}工具`,
+      },
+    ].map((c) => `
+      <div class="kpi-card" ${c.title ? `title="${esc(c.title)}"` : ''}>
+        <div class="kpi-label">${esc(c.label)}</div>
+        <div class="kpi-value ${c.cls}">${esc(c.val)}<span class="kpi-unit">${esc(c.unit)}</span></div>
+        ${c.sub ? `<div class="kpi-sub">${esc(c.sub)}</div>` : ''}
+      </div>
+    `).join('');
+
+    const sourceMap = {
+      live: 'Trace实时',
+      archive: 'Trace归档',
+      permanent: '永久日志',
+      live_memory: '内存实时',
+      sqlite: 'SQLite',
+      none: '暂无记录',
+    };
+    document.getElementById('secondaryStrip').innerHTML = [
+      { k: '会话总 Token', v: fmtTok(o.sessionTokens || 0) },
+      { k: '轮次 / 调用', v: `${o.sessionTurns || 0} / ${o.sessionTraceCalls || o.sessionSteps || 0}` },
+      { k: '工具 / 异常', v: `${o.sessionToolCalls || 0} / ${o.sessionErrorCalls || 0}`, cls: o.sessionErrorCalls > 0 ? 'val-red' : '' },
+      { k: '主数据源', v: sourceMap[o.traceSource] || o.traceSource || '—', cls: o.traceSource === 'live' ? 'val-green' : '' },
+    ].map((x) => `
+      <div class="strip-item">
+        <div class="strip-k">${esc(x.k)}</div>
+        <div class="strip-v ${x.cls || ''}">${esc(x.v)}</div>
+      </div>
+    `).join('');
+
+    const ctx = snap.contextBreakdown || {};
+    const total = ctx.total || 0;
+    const limit = ctx.limit || 0;
+    const compactSuffix = ctx.compactLimitTokens > 0
+      ? ` · 红线 ${fmtTok(ctx.compactLimitTokens)}`
+      : '';
+    document.getElementById('ctxHeaderText').textContent = limit > 0
+      ? `${fmtTok(total)} / ${fmtTok(limit)} (${ctx.pct ?? 0}%)${compactSuffix}`
+      : `${fmtTok(total)}${compactSuffix}`;
+
+    const segments = ctx.segments || [];
+    const barDenominator = limit > 0 ? Math.max(limit, total) : Math.max(1, total);
+    document.getElementById('ctxBar').innerHTML = segments
+      .filter((s) => s.key !== 'free' && s.tokens > 0)
+      .map((s) => {
+        const w = Math.max(1.2, (s.tokens / barDenominator) * 100);
+        return `<div class="ctx-seg" style="width:${w.toFixed(2)}%;background:${esc(s.color || '#6366f1')}" title="${esc(s.label)}: ${fmtTok(s.tokens)}"></div>`;
+      })
+      .join('');
+
+    const nonFree = segments.filter((s) => s.key !== 'free');
+    document.getElementById('ctxLegend').innerHTML = nonFree.length
+      ? nonFree.map((s) => `
+        <div class="legend-row">
+          <span class="legend-left">
+            <span class="swatch" style="background:${esc(s.color || '#6366f1')}"></span>
+            <span class="legend-name">${esc(s.label)}</span>
+          </span>
+          <span class="legend-val">${fmtTok(s.tokens)}</span>
+        </div>
+      `).join('')
+      : '<div class="empty">暂无上下文构成数据</div>';
+
+    const topTools = sess?.topTools || [];
+    const topMcp = sess?.topMcp || [];
+    const skills = sess?.usedSkills || [];
+    const env = snap.environment || {};
+    const metaParts = [];
+    if (ctx.toolSchemaCount) metaParts.push(`Schema ${ctx.toolSchemaCount}`);
+    if (sess?.executionProfile) metaParts.push(sess.executionProfile);
+    if (sess?.routingMode) metaParts.push(`路由:${sess.routingMode}`);
+    document.getElementById('toolsMetaText').textContent = metaParts.join(' · ') || '—';
+
+    const chipItems = [];
+    for (const sk of skills) {
+      chipItems.push(`<span class="chip skill">Skill: <b>${esc(sk)}</b></span>`);
+    }
+    for (const tl of topTools) {
+      chipItems.push(`<span class="chip">${esc(tl.name)} <b>×${tl.count}</b></span>`);
+    }
+    for (const mc of topMcp) {
+      chipItems.push(`<span class="chip mcp">${esc(mc.name.replace(/^mcp__/, ''))} <b>×${mc.count}</b></span>`);
+    }
+    if (env.memoryV2?.exists) {
+      chipItems.push(`<span class="chip">记忆经验 <b>${env.memoryV2.experienceJobsTotal}</b></span>`);
+    }
+    if (sess?.completionChecks?.length) {
+      const passed = sess.completionChecks.filter((c) => c.passed).length;
+      chipItems.push(`<span class="chip ok">完成自检 <b>${passed}/${sess.completionChecks.length}</b></span>`);
+    }
+    document.getElementById('toolsChips').innerHTML = chipItems.length
+      ? chipItems.join('')
+      : '<div class="ctrl-hint">本会话尚未调用工具或 Skill</div>';
+  }
+
+  function renderStats(snap) {
+    const o = snap.overview || {};
+    document.querySelectorAll('#rangePills .pill').forEach((b) => {
+      b.classList.toggle('active', b.dataset.range === state.range);
+    });
+    document.getElementById('statsModelBadge').textContent =
+      `均速 ${o.rangeAvgTokPerSec || 0} t/s${o.avgTtfbMs ? ` · 均TTFT ${fmtSec(o.avgTtfbMs)}s` : ''}`;
+
+    const rangeCache = fmtCache(o.cacheHitPct);
+    document.getElementById('statsKpiGrid').innerHTML = [
+      { label: '总 Token', val: fmtTok(o.rangeTotalTokens || 0), unit: '', cls: 'val-accent' },
+      {
+        label: '缓存命中',
+        val: rangeCache.text,
+        unit: '',
+        cls: rangeCache.cls,
+        title: rangeCache.title,
+        sub: o.rangeCachedTokens > 0 ? `命中 ${fmtTok(o.rangeCachedTokens)}` : '',
+      },
+      {
+        label: '消耗点数',
+        val: `${o.rangePoints || 0}`,
+        unit: '点',
+        cls: (o.rangePoints || 0) > 0 ? 'val-accent' : '',
+        sub: o.availablePoints !== null && o.availablePoints !== undefined
+          ? `余 ${o.availablePoints} 点${o.totalTrackedPoints > 0 ? ` · 累计 ${o.totalTrackedPoints}` : ''}`
+          : (o.totalTrackedPoints > 0 ? `累计已追踪 ${o.totalTrackedPoints} 点` : ''),
+      },
+      {
+        label: '会话 / 步数',
+        val: `${o.rangeSessions || 0}`,
+        unit: `/ ${o.rangeSteps || 0}步`,
+        cls: '',
+        sub: `${o.rangeToolCalls || 0} 次工具`,
+      },
+    ].map((c) => `
+      <div class="kpi-card" ${c.title ? `title="${esc(c.title)}"` : ''}>
+        <div class="kpi-label">${esc(c.label)}</div>
+        <div class="kpi-value ${c.cls}">${esc(c.val)}<span class="kpi-unit">${esc(c.unit)}</span></div>
+        ${c.sub ? `<div class="kpi-sub">${esc(c.sub)}</div>` : ''}
+      </div>
+    `).join('');
+
+    const series = (snap.dailySeries || []).slice(-14);
+    document.getElementById('trendSubText').textContent = series.length
+      ? `最近 ${series.length} 天 · 发现 ${o.totalSessionsDiscovered || 0} 会话`
+      : '暂无趋势数据';
+
+    const chartEl = document.getElementById('dailyChart');
+    if (!series.length) {
+      chartEl.innerHTML = '<div class="empty">当前时间范围无调用记录</div>';
+    } else {
+      const maxTok = Math.max(1, ...series.map((d) => d.totalTokens));
+      const W = 490;
+      const H = 96;
+      const padB = 18;
+      const barAreaH = H - padB - 6;
+      const gap = 4;
+      const bw = Math.max(8, Math.floor((W - gap * (series.length - 1)) / series.length));
+      const rects = series.map((d, idx) => {
+        const h = Math.max(3, Math.round((d.totalTokens / maxTok) * barAreaH));
+        const x = idx * (bw + gap);
+        const y = barAreaH - h + 4;
+        const label = d.date.slice(5);
+        return `
+          <g>
+            <rect x="${x}" y="${y}" width="${bw}" height="${h}" rx="3" fill="var(--accent)" opacity="0.86">
+              <title>${esc(d.date)}: ${fmtTok(d.totalTokens)} tokens (${d.steps} 步)</title>
+            </rect>
+            ${series.length <= 10 || idx === 0 || idx === series.length - 1 || idx % 2 === 0
+              ? `<text x="${x + bw / 2}" y="${H - 3}" text-anchor="middle" font-size="9" fill="var(--text-3)">${esc(label)}</text>`
+              : ''}
+          </g>
+        `;
+      }).join('');
+      chartEl.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="none">${rects}</svg>`;
+    }
+
+    document.querySelectorAll('#rankPills .pill').forEach((b) => {
+      b.classList.toggle('active', b.dataset.rank === state.rankKind);
+    });
+
+    const rankSubMap = { model: '按总 Token', workspace: '按总 Token', session: '按总 Token', tool: '按调用次数' };
+    document.getElementById('rankSubText').textContent = rankSubMap[state.rankKind] || '按总 Token';
+
+    let rows = [];
+    if (state.rankKind === 'model') {
+      rows = (snap.modelRanking || []).slice(0, 8).map((m) => ({
+        name: m.model,
+        metric: m.totalTokens,
+        meta: `${fmtTok(m.totalTokens)} · ${m.steps}步 · 缓存${fmtCache(m.cacheHitPct).text}${m.points > 0 ? ` · ${m.points}点` : ''}`,
+      }));
+    } else if (state.rankKind === 'workspace') {
+      rows = (snap.workspaceRanking || []).slice(0, 8).map((w) => ({
+        name: w.workspace || w.cwd || 'Unknown',
+        metric: w.totalTokens,
+        meta: `${fmtTok(w.totalTokens)} · ${w.sessions}会话${w.points > 0 ? ` · ${w.points}点` : ''}`,
+      }));
+    } else if (state.rankKind === 'tool') {
+      rows = (snap.toolRanking || []).slice(0, 10).map((t) => ({
+        name: (t.isMcp ? '[MCP] ' : '') + t.toolName.replace(/^mcp__/, ''),
+        metric: t.count,
+        meta: `${t.count}次 · 均${t.avgDurationMs}ms${t.errorCount ? ` · 失败${t.errorCount}` : ''}`,
+      }));
+    } else {
+      rows = (snap.sessionRanking || []).slice(0, 8).map((s) => ({
+        name: s.title || s.workspaceName || s.hash,
+        metric: s.totalTokens,
+        meta: `${fmtTok(s.totalTokens)} · ${s.steps}步 · 缓存${fmtCache(s.cacheHitPct).text}${s.points > 0 ? ` · ${s.points}点` : ''}`,
+      }));
+    }
+
+    const maxRank = Math.max(1, ...rows.map((r) => r.metric));
+    document.getElementById('rankList').innerHTML = rows.length
+      ? rows.map((r) => {
+          const pct = Math.max(3, Math.round((r.metric / maxRank) * 100));
+          return `
+            <div class="rank-row">
+              <div class="rank-top">
+                <span class="rank-name" title="${esc(r.name)}">${esc(r.name)}</span>
+                <span class="rank-meta">${esc(r.meta)}</span>
+              </div>
+              <div class="rank-track"><div class="rank-fill" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join('')
+      : '<div class="empty">暂无排行数据</div>';
+  }
+
+  function sortIndicator(activeKey, colKey, dir) {
+    if (activeKey !== colKey) return '';
+    return dir === 'asc' ? ' ▲' : ' ▼';
+  }
+
+  function getCallRecords(snap) {
+    const sess = snap.selectedSession;
+    const rawTrace = sess?.traceCalls || [];
+    const rawSteps = sess?.steps || [];
+    const usingTrace = rawTrace.length > 0;
+    const list = usingTrace ? rawTrace : rawSteps;
+    const mFilter = state.stepModelFilter;
+    const filteredByModel = mFilter === '__all__' ? list : list.filter((x) => x.model === mFilter);
+    return {
+      sess,
+      usingTrace,
+      callsByModel: filteredByModel,
+      turnsByModel: mFilter === '__all__'
+        ? sess?.turns || []
+        : (sess?.turns || []).filter((t) => (t.models || []).includes(mFilter)),
+      stepsByModel: mFilter === '__all__'
+        ? rawSteps
+        : rawSteps.filter((s) => s.model === mFilter),
+      toolCalls: sess?.toolCalls || [],
+    };
+  }
+
+  function renderStepsSubHeader(snap) {
+    const { sess, callsByModel, toolCalls } = getCallRecords(snap);
+    document.getElementById('subTabCallsBtn').textContent = `底层调用 (${callsByModel.length})`;
+    document.getElementById('subTabToolsBtn').textContent = `工具 (${toolCalls.length})`;
+
+    document.querySelectorAll('#stepsSubTabs .pill').forEach((b) => {
+      b.classList.toggle('active', b.dataset.subtab === state.stepsSubTab);
+    });
+    document.querySelectorAll('#pane-steps .subpane').forEach((p) => {
+      p.classList.toggle('active', p.id === `subpane-${state.stepsSubTab}`);
+    });
+
+    const modelSel = document.getElementById('stepsModelFilter');
+    const breakdown = sess?.modelBreakdown || [];
+    if (state.stepModelFilter !== '__all__' && !breakdown.some((m) => m.model === state.stepModelFilter)) {
+      state.stepModelFilter = '__all__';
+    }
+    const opts = ['<option value="__all__">全部模型</option>'];
+    for (const m of breakdown) {
+      const selected = state.stepModelFilter === m.model ? 'selected' : '';
+      opts.push(
+        `<option value="${esc(m.model)}" ${selected}>${esc(shortModel(m.model))} (${m.steps})</option>`,
+      );
+    }
+    modelSel.innerHTML = opts.join('');
+  }
+
+  function renderTurnsSubView(snap) {
+    const { turnsByModel } = getCallRecords(snap);
+    const cols = [
+      { key: 'turn', label: '轮次', cls: 'left' },
+      { key: 'prompt', label: '提问', cls: 'left' },
+      { key: 'steps', label: '步数' },
+      { key: 'duration', label: '耗时' },
+      { key: 'delta', label: '上下文' },
+      { key: 'cache', label: '缓存' },
+      { key: 'points', label: '点数' },
+    ];
+    document.getElementById('turnsThead').innerHTML = `<tr>${cols
+      .map(
+        (c) =>
+          `<th data-tsort="${c.key}" class="${c.cls || ''} ${state.turnSortKey === c.key ? 'sorted' : ''}">${esc(c.label)}${sortIndicator(state.turnSortKey, c.key, state.turnSortDir)}</th>`,
+      )
+      .join('')}</tr>`;
+
+    const sorted = [...turnsByModel].sort((a, b) => {
+      const dir = state.turnSortDir === 'asc' ? 1 : -1;
+      switch (state.turnSortKey) {
+        case 'prompt':
+          return dir * String(a.promptPreview || '').localeCompare(String(b.promptPreview || ''));
+        case 'steps':
+          return dir * ((a.stepCount || 0) - (b.stepCount || 0));
+        case 'duration':
+          return dir * ((a.durationMs || 0) - (b.durationMs || 0));
+        case 'delta':
+          return dir * ((a.contextDelta || 0) - (b.contextDelta || 0));
+        case 'cache':
+          return dir * ((a.cacheHitPct ?? -1) - (b.cacheHitPct ?? -1));
+        case 'points':
+          return dir * ((a.pointsEst || 0) - (b.pointsEst || 0));
+        default:
+          return dir * ((a.turn || 0) - (b.turn || 0));
+      }
+    });
+
+    const tbody = document.getElementById('turnsTbody');
+    if (!sorted.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无轮次记录</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = sorted
+      .slice(0, 120)
+      .map((t) => {
+        const isExp = state.expandedTurns.has(t.turn);
+        const cache = fmtCache(t.cacheHitPct);
+        const deltaCls = t.isCompaction || t.contextDelta < 0 ? 'val-blue' : 'val-muted';
+        const deltaTitle = t.isCompaction
+          ? `触发上下文压缩（末态上下文 ${fmtTok(t.endContextTokens)}）`
+          : `本轮净增上下文（末态 ${fmtTok(t.endContextTokens)}）`;
+        const ptsText = t.pointsAllocated && t.pointsEst > 0 ? `~${t.pointsEst}点` : '—';
+        const ptsTitle = t.pointsAllocated && t.pointsEst > 0
+          ? '按客户端会话总扣点与各轮非缓存 token 权重分摊估算'
+          : '客户端本地暂未记录该会话点数字段';
+        const rowHtml = `
+          <tr class="main-row ${isExp ? 'expanded' : ''}" data-turn="${t.turn}">
+            <td class="left"><span class="chev">${isExp ? '▾' : '›'}</span><span class="turn-num">#${t.turn}</span></td>
+            <td class="left" title="${esc(t.promptPreview)}"><span class="prompt-cell">${esc(t.promptPreview || `Turn #${t.turn}`)}</span></td>
+            <td>${t.stepCount}</td>
+            <td>${esc(fmtDuration(t.durationMs))}</td>
+            <td class="${deltaCls}" title="${esc(deltaTitle)}">${esc(fmtDelta(t.contextDelta))}</td>
+            <td class="${cache.cls}" title="${esc(cache.title)}">${esc(cache.text)}</td>
+            <td title="${esc(ptsTitle)}"><b>${esc(ptsText)}</b></td>
+          </tr>
+        `;
+        if (!isExp) return rowHtml;
+
+        const subSteps = (t.steps || []).filter(
+          (s) => state.stepModelFilter === '__all__' || s.model === state.stepModelFilter,
+        );
+        const subRows = subSteps
+          .map((s) => {
+            const sc = fmtCache(s.cacheHitPct);
+            const toolsText = (s.tools || []).map((x) => x.replace(/^mcp__/, '')).join(', ');
+            return `
+              <tr>
+                <td class="left">S${s.step}</td>
+                <td class="left" title="${esc(s.model)}">${esc(shortModel(s.model))}</td>
+                <td>${fmtTok(s.promptTokens)}</td>
+                <td>${fmtTok(s.completionTokens)}</td>
+                <td>${s.ttfbMs !== null && s.ttfbMs !== undefined ? `${fmtSec(s.ttfbMs)}s` : '—'}</td>
+                <td>${s.tokPerSec > 0 ? `${s.tokPerSec}` : '—'}</td>
+                <td class="${sc.cls}" title="${esc(sc.title)}">${esc(sc.text)}</td>
+                <td>${esc(fmtDuration(s.durationMs))}</td>
+              </tr>
+              ${toolsText ? `<tr><td colspan="8" class="left" style="padding:2px 4px 5px;color:var(--text-3);">工具: ${esc(toolsText)}</td></tr>` : ''}
+            `;
+          })
+          .join('');
+
+        return (
+          rowHtml +
+          `<tr><td colspan="7" class="sub-detail-cell"><div class="turn-steps-wrap">
+            <div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-2);">
+              <span>轮次 #${t.turn} · ${fmtTime(t.startTimestamp)}${t.ttfbMs !== null && t.ttfbMs !== undefined ? ` · TTFT ${fmtSec(t.ttfbMs)}s` : ''}</span>
+              <span>输入 ${fmtTok(t.promptTokens)} · 输出 ${fmtTok(t.completionTokens)}${t.cacheReported ? ` · 缓存 ${fmtTok(t.cachedTokens)}` : ''}</span>
+            </div>
+            <table class="mini-table">
+              <colgroup>
+                <col style="width:28px" />
+                <col />
+                <col style="width:48px" />
+                <col style="width:42px" />
+                <col style="width:44px" />
+                <col style="width:42px" />
+                <col style="width:44px" />
+                <col style="width:52px" />
+              </colgroup>
+              <thead><tr>
+                <th class="left">步</th><th class="left">模型</th><th>输入</th><th>输出</th><th>TTFT</th><th>t/s</th><th>缓存</th><th>耗时</th>
+              </tr></thead>
+              <tbody>${subRows || '<tr><td colspan="8" class="left">无匹配步骤</td></tr>'}</tbody>
+            </table>
+          </div></td></tr>`
+        );
+      })
+      .join('');
+  }
+
+  function renderCallsSubView(snap) {
+    const { usingTrace, callsByModel } = getCallRecords(snap);
+    const q = state.stepQuery.trim().toLowerCase();
+    const byQuery = q
+      ? callsByModel.filter((c) =>
+          `${c.model || ''} ${c.callKindLabel || ''} ${c.finishReason || ''} ${(c.tools || []).join(' ')} ${c.promptPreview || ''}`
+            .toLowerCase()
+            .includes(q),
+        )
+      : callsByModel;
+
+    const counts = {
+      all: byQuery.length,
+      main: byQuery.filter((c) => !c.isError && c.callKind === 'main').length,
+      bg: byQuery.filter((c) => !c.isError && c.callKind !== 'main').length,
+      slow_ttft: byQuery.filter((c) => (c.ttfbMs ?? c.durationMs ?? 0) > 5000).length,
+      low_cache: byQuery.filter((c) => c.cacheReported && (c.cacheHitPct ?? 100) < 50).length,
+      error: byQuery.filter((c) => c.isError).length,
+    };
+
+    const chipDefs = [
+      { key: 'all', label: `全部 (${counts.all})` },
+      { key: 'main', label: `主回复 (${counts.main})` },
+      { key: 'bg', label: `后台 (${counts.bg})` },
+      { key: 'slow_ttft', label: `慢响应>5s (${counts.slow_ttft})` },
+      { key: 'low_cache', label: `低缓存 (${counts.low_cache})` },
+      ...(counts.error > 0 ? [{ key: 'error', label: `异常 (${counts.error})` }] : []),
+    ];
+    document.getElementById('stepFilters').innerHTML = chipDefs
+      .map(
+        (c) =>
+          `<button class="pill chip-pill ${state.stepFilter === c.key ? 'active' : ''}" data-filter="${c.key}" type="button">${esc(c.label)}</button>`,
+      )
+      .join('');
+
+    const filtered = byQuery.filter((c) => {
+      if (state.stepFilter === 'main') return !c.isError && c.callKind === 'main';
+      if (state.stepFilter === 'bg') return !c.isError && c.callKind !== 'main';
+      if (state.stepFilter === 'slow_ttft') return (c.ttfbMs ?? c.durationMs ?? 0) > 5000;
+      if (state.stepFilter === 'low_cache') return c.cacheReported && (c.cacheHitPct ?? 100) < 50;
+      if (state.stepFilter === 'error') return !!c.isError;
+      return true;
+    });
+
+    document.getElementById('stepFilterCount').textContent = `${filtered.length} / ${callsByModel.length} 条`;
+
+    const cols = [
+      { key: 'kind', label: '类型', cls: 'left' },
+      { key: 'model', label: '模型', cls: 'left' },
+      { key: 'prompt', label: '输入' },
+      { key: 'cache', label: '缓存' },
+      { key: 'ttfb', label: usingTrace ? 'TTFT' : '耗时' },
+      { key: 'speed', label: 't/s' },
+      { key: 'duration', label: '总耗' },
+      { key: 'completion', label: '输出' },
+    ];
+    document.getElementById('callsThead').innerHTML = `<tr>${cols
+      .map(
+        (c) =>
+          `<th data-csort="${c.key}" class="${c.cls || ''} ${state.callSortKey === c.key ? 'sorted' : ''}">${esc(c.label)}${sortIndicator(state.callSortKey, c.key, state.callSortDir)}</th>`,
+      )
+      .join('')}</tr>`;
+
+    const sorted = [...filtered].sort((a, b) => {
+      const dir = state.callSortDir === 'asc' ? 1 : -1;
+      switch (state.callSortKey) {
+        case 'kind':
+          return dir * String(a.callKindLabel || '').localeCompare(String(b.callKindLabel || ''));
+        case 'model':
+          return dir * String(a.model || '').localeCompare(String(b.model || ''));
+        case 'prompt':
+          return dir * ((a.promptTokens || 0) - (b.promptTokens || 0));
+        case 'cache':
+          return dir * ((a.cacheHitPct ?? -1) - (b.cacheHitPct ?? -1));
+        case 'ttfb':
+          return dir * (((a.ttfbMs ?? a.durationMs) || 0) - ((b.ttfbMs ?? b.durationMs) || 0));
+        case 'speed':
+          return dir * ((a.tokPerSec || 0) - (b.tokPerSec || 0));
+        case 'duration':
+          return dir * ((a.durationMs || 0) - (b.durationMs || 0));
+        case 'completion':
+          return dir * ((a.completionTokens || 0) - (b.completionTokens || 0));
+        default: {
+          const at = a.timestamp || (a.turn || 0) * 10000 + (a.step || 0);
+          const bt = b.timestamp || (b.turn || 0) * 10000 + (b.step || 0);
+          return dir * (at - bt);
+        }
+      }
+    });
+
+    const tbody = document.getElementById('callsTbody');
+    if (!sorted.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">没有匹配的底层调用记录</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = sorted
+      .slice(0, 120)
+      .map((c, idx) => {
+        const cid = c.callId || `${c.turn}:${c.step}:${idx}`;
+        const isExp = state.expandedCalls.has(cid);
+        const cache = fmtCache(c.cacheHitPct);
+        const kindCls = c.isError ? 'bk-error' : c.callKind === 'main' ? 'bk-main' : 'bk-bg';
+        const kindLabel = c.callKindLabel || (c.callKind === 'main' ? '主回复' : c.callKind || '调用');
+        const ttfbText = c.ttfbMs !== null && c.ttfbMs !== undefined ? `${fmtSec(c.ttfbMs)}s` : fmtDuration(c.durationMs);
+        const rowHtml = `
+          <tr class="main-row ${isExp ? 'expanded' : ''}" data-callid="${esc(cid)}">
+            <td class="left"><span class="chev">${isExp ? '▾' : '›'}</span><span class="badge-kind ${kindCls}">${esc(kindLabel)}</span></td>
+            <td class="left" title="${esc(c.model)}">${esc(shortModel(c.model))}</td>
+            <td>${fmtTok(c.promptTokens)}</td>
+            <td class="${cache.cls}" title="${esc(cache.title)}">${esc(cache.text)}</td>
+            <td>${esc(ttfbText)}</td>
+            <td class="${c.tokPerSec > 0 ? 'val-green' : 'val-muted'}">${c.tokPerSec > 0 ? `${c.tokPerSec}` : '—'}</td>
+            <td>${esc(fmtDuration(c.durationMs))}</td>
+            <td><b>${fmtTok(c.completionTokens)}</b></td>
+          </tr>
+        `;
+        if (!isExp) return rowHtml;
+
+        const toolsChips = (c.tools || [])
+          .map((t) => `<span class="chip ${t.startsWith('mcp__') ? 'mcp' : ''}">${esc(t.replace(/^mcp__/, ''))}</span>`)
+          .join('');
+        const rc = c.roleChars || {};
+        return (
+          rowHtml +
+          `<tr><td colspan="8" class="sub-detail-cell"><div class="step-drawer">
+            <div style="display:flex;justify-content:space-between;gap:8px;">
+              <span><b>模型:</b> ${esc(c.model)} ${c.finishReason ? `· 结束: <code>${esc(c.finishReason)}</code>` : ''}</span>
+              <span>${fmtTime(c.timestamp)}</span>
+            </div>
+            <div class="drawer-kv">
+              <span>输入: <b>${fmtTok(c.promptTokens)}</b></span>
+              <span>缓存: <b class="${cache.cls}">${c.cacheReported ? `${fmtTok(c.cachedTokens)} (${cache.text})` : '—'}</b></span>
+              <span>输出: <b>${fmtTok(c.completionTokens)}</b></span>
+              <span>TTFT: <b>${c.ttfbMs !== null && c.ttfbMs !== undefined ? `${c.ttfbMs}ms` : '—'}</b></span>
+              <span>纯生速: <b>${c.tokPerSec > 0 ? `${c.tokPerSec} t/s` : '—'}</b></span>
+              <span>总耗时: <b>${fmtDuration(c.durationMs)}</b></span>
+              ${rc.system !== undefined ? `<span>Sys/Tool字符: <b>${fmtTok(rc.system || 0)} / ${fmtTok(rc.tool || 0)}</b></span>` : ''}
+              ${c.bodyBytes ? `<span>请求体: <b>${(c.bodyBytes / 1024).toFixed(1)}KB</b></span>` : ''}
+              ${c.toolCount ? `<span>Schema工具: <b>${c.toolCount} (${c.mcpToolCount || 0} MCP)</b></span>` : ''}
+            </div>
+            ${toolsChips ? `<div class="chips">${toolsChips}</div>` : '<div class="ctrl-hint">本步无工具调用</div>'}
+          </div></td></tr>`
+        );
+      })
+      .join('');
+  }
+
+  function renderToolsSubView(snap) {
+    const { toolCalls } = getCallRecords(snap);
+    const cols = [
+      { key: 'name', label: '工具 / MCP 名称', cls: 'left' },
+      { key: 'server', label: '来源', cls: 'left' },
+      { key: 'duration', label: '耗时' },
+      { key: 'output', label: '返回字符' },
+      { key: 'status', label: '状态' },
+    ];
+    document.getElementById('toolsThead').innerHTML = `<tr>${cols
+      .map(
+        (c) =>
+          `<th data-toolsort="${c.key}" class="${c.cls || ''} ${state.toolSortKey === c.key ? 'sorted' : ''}">${esc(c.label)}${sortIndicator(state.toolSortKey, c.key, state.toolSortDir)}</th>`,
+      )
+      .join('')}</tr>`;
+
+    const sorted = [...toolCalls].sort((a, b) => {
+      const dir = state.toolSortDir === 'asc' ? 1 : -1;
+      switch (state.toolSortKey) {
+        case 'name':
+          return dir * String(a.toolName || '').localeCompare(String(b.toolName || ''));
+        case 'server':
+          return dir * String(a.serverName || (a.isMcp ? 'MCP' : 'builtin')).localeCompare(String(b.serverName || (b.isMcp ? 'MCP' : 'builtin')));
+        case 'duration':
+          return dir * ((a.durationMs || 0) - (b.durationMs || 0));
+        case 'output':
+          return dir * ((a.outputChars || 0) - (b.outputChars || 0));
+        case 'status':
+          return dir * (Number(a.success !== false) - Number(b.success !== false));
+        default:
+          return dir * ((a.timestampMs || 0) - (b.timestampMs || 0));
+      }
+    });
+
+    const tbody = document.getElementById('toolsTbody');
+    if (!sorted.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">本会话暂无工具调用记录</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = sorted
+      .slice(0, 120)
+      .map((t) => {
+        const cleanName = String(t.toolName || 'unknown').replace(/^mcp__/, '');
+        const sourceLabel = t.serverName || (t.isMcp ? 'MCP' : '内置');
+        const ok = t.success !== false && !t.error;
+        return `
+          <tr>
+            <td class="left" title="${esc(t.toolName)}">${t.isMcp ? '<span class="badge-kind bk-main" style="margin-right:4px;">MCP</span>' : ''}${esc(cleanName)}</td>
+            <td class="left">${esc(sourceLabel)}</td>
+            <td>${t.durationMs > 0 ? `${t.durationMs}ms` : '—'}</td>
+            <td>${fmtTok(t.outputChars || 0)}</td>
+            <td class="${ok ? 'val-green' : 'val-red'}" title="${esc(t.error || '')}">${ok ? '成功' : '失败'}</td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
+
+  function renderSummarySubView(snap) {
+    const { sess, stepsByModel } = getCallRecords(snap);
+
+    document.querySelectorAll('#summaryMetricPills .pill').forEach((b) => {
+      b.classList.toggle('active', b.dataset.metric === state.summaryMetric);
+    });
+
+    const chrono = [...stepsByModel].sort(
+      (a, b) => (a.turn || 0) * 10000 + (a.step || 0) - ((b.turn || 0) * 10000 + (b.step || 0)),
+    );
+    const chartEl = document.getElementById('summaryStepChart');
+    const subEl = document.getElementById('summaryChartSub');
+
+    if (!chrono.length) {
+      subEl.textContent = '暂无单步趋势数据';
+      chartEl.innerHTML = '<div class="empty">当前筛选无步骤数据</div>';
+    } else {
+      const valOf = (s) => {
+        if (state.summaryMetric === 'speed') return Number(s.tokPerSec) || 0;
+        if (state.summaryMetric === 'ttfb') return Number(((s.ttfbMs || 0) / 1000).toFixed(2));
+        if (state.summaryMetric === 'duration') return Number(((s.durationMs || 0) / 1000).toFixed(2));
+        if (state.summaryMetric === 'output') return Number(s.completionTokens) || 0;
+        return Number(s.contextTokens) || 0;
+      };
+      const fmtVal = (v) => {
+        if (state.summaryMetric === 'speed') return `${v} t/s`;
+        if (state.summaryMetric === 'ttfb' || state.summaryMetric === 'duration') return `${v}s`;
+        return fmtTok(v);
+      };
+
+      const vals = chrono.map(valOf);
+      const maxV = Math.max(0.00001, ...vals);
+      const nonZero = vals.filter((v) => v > 0);
+      const avgV = nonZero.length ? nonZero.reduce((a, b) => a + b, 0) / nonZero.length : 0;
+      const compactions = chrono.filter((s) => s.isCompaction).length;
+      subEl.textContent = `共 ${chrono.length} 步 · 均值 ${fmtVal(Number(avgV.toFixed(2)))} · 峰值 ${fmtVal(Number(maxV.toFixed(2)))}${compactions ? ` · 压缩 ${compactions} 次` : ''}`;
+
+      const W = 490;
+      const H = 96;
+      const padX = 8;
+      const padY = 10;
+      const plotW = W - padX * 2;
+      const plotH = H - padY * 2;
+      const pts = chrono.map((s, idx) => {
+        const x = chrono.length === 1 ? padX + plotW / 2 : padX + (idx / (chrono.length - 1)) * plotW;
+        const y = padY + plotH - (vals[idx] / maxV) * plotH;
+        return { x, y, v: vals[idx], s };
+      });
+      const poly = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+      const area = `${pts[0].x.toFixed(1)},${padY + plotH} ${poly} ${pts[pts.length - 1].x.toFixed(1)},${padY + plotH}`;
+      const markers = pts
+        .map((p) => {
+          const mark = p.s.isCompaction
+            ? `<line x1="${p.x.toFixed(1)}" y1="${padY}" x2="${p.x.toFixed(1)}" y2="${padY + plotH}" stroke="var(--blue)" stroke-dasharray="3 2" opacity="0.65"/>`
+            : '';
+          return `${mark}<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${pts.length > 60 ? 1.8 : 2.6}" fill="${p.s.isCompaction ? 'var(--blue)' : 'var(--accent)'}"><title>T${p.s.turn}·S${p.s.step} (${p.s.model}): ${fmtVal(p.v)}</title></circle>`;
+        })
+        .join('');
+      chartEl.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="none">
+        <polygon points="${area}" fill="var(--accent)" opacity="0.14"></polygon>
+        <polyline fill="none" stroke="var(--accent)" stroke-width="1.8" points="${poly}"></polyline>
+        ${markers}
+      </svg>`;
+    }
+
+    const breakdown = (sess?.modelBreakdown || []).filter(
+      (m) => state.stepModelFilter === '__all__' || m.model === state.stepModelFilter,
+    );
+    document.getElementById('summaryModelCount').textContent = `${breakdown.length} 个模型`;
+    document.getElementById('summaryModelList').innerHTML = breakdown.length
+      ? breakdown
+          .map((m) => {
+            const cache = fmtCache(m.cacheHitPct);
+            return `
+              <div class="model-card">
+                <div class="model-card-top">
+                  <span class="model-card-name" title="${esc(m.model)}">${esc(m.model)}</span>
+                  <span class="model-card-cost">${esc(m.points > 0 ? fmtPts(m.points) : `${m.avgTokPerSec || 0} t/s`)}</span>
+                </div>
+                <div class="model-card-grid">
+                  <span>调用: <b>${m.turns}轮 / ${m.steps}步</b></span>
+                  <span>总 Token: <b>${fmtTok(m.totalTokens)}</b></span>
+                  <span>均速/峰值: <b>${m.avgTokPerSec || 0} / ${m.peakTokPerSec || 0} t/s</b></span>
+                  <span>缓存: <b class="${cache.cls}" title="${esc(cache.title)}">${esc(cache.text)}</b></span>
+                </div>
+                ${m.topTools?.length ? `<div class="chips">${m.topTools.map((tl) => `<span class="chip">${esc(tl.name.replace(/^mcp__/, ''))} <b>×${tl.count}</b></span>`).join('')}</div>` : ''}
+              </div>
+            `;
+          })
+          .join('')
+      : '<div class="empty">暂无模型分解数据</div>';
+
+    const chips = [];
+    for (const sk of sess?.usedSkills || []) {
+      chips.push(`<span class="chip skill">Skill: <b>${esc(sk)}</b></span>`);
+    }
+    for (const tl of sess?.topTools || []) {
+      chips.push(`<span class="chip">${esc(tl.name)} <b>×${tl.count}</b></span>`);
+    }
+    for (const mc of sess?.topMcp || []) {
+      chips.push(`<span class="chip mcp">${esc(mc.name.replace(/^mcp__/, ''))} <b>×${mc.count}</b></span>`);
+    }
+    document.getElementById('summaryToolsMeta').textContent = `${sess?.toolCallCount || 0} 次调用`;
+    document.getElementById('summaryToolsChips').innerHTML = chips.length
+      ? chips.join('')
+      : '<div class="ctrl-hint">本会话未调用工具或 Skill</div>';
+  }
+
+  function renderStepsTab(snap) {
+    renderStepsSubHeader(snap);
+    renderTurnsSubView(snap);
+    renderCallsSubView(snap);
+    renderToolsSubView(snap);
+    renderSummarySubView(snap);
+  }
+
+  function renderControl(snap) {
+    const o = snap.overview || {};
+    const ledgerParts = [];
+    if (o.availablePoints !== null && o.availablePoints !== undefined) {
+      ledgerParts.push(`余额 ${o.availablePoints} 点`);
+    }
+    if (o.enterpriseTopupPoints !== null && o.enterpriseTopupPoints !== undefined && o.enterpriseTopupPoints > 0) {
+      ledgerParts.push(`企业充值 ${o.enterpriseTopupPoints} 点`);
+    }
+    if (o.totalTrackedPoints > 0) {
+      ledgerParts.push(`累计已追踪 ${o.totalTrackedPoints} 点`);
+    }
+    document.getElementById('pointsLedgerSummary').textContent = ledgerParts.length ? ledgerParts.join(' · ') : '暂未读取到点数账本';
+
+    document.querySelectorAll('#pollPills .pill').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.poll) === state.pollMs);
+    });
+
+    const sources = snap.diagnostics?.sources || [];
+    const activeCount = sources.filter((s) => s.exists).length;
+    document.getElementById('diagSummaryText').textContent = `${activeCount} / ${sources.length} 源在线`;
+    document.getElementById('diagGrid').innerHTML = sources
+      .map(
+        (s) => `
+          <div class="diag-item">
+            <div class="diag-top">
+              <span>${esc(s.label)}</span>
+              <span class="diag-dot ${s.exists ? 'on' : 'off'}" title="${s.exists ? '已连接' : '未发现'}"></span>
+            </div>
+            <div class="diag-detail" title="${esc(s.detail)}">${esc(s.detail)}</div>
+          </div>
+        `,
+      )
+      .join('');
+
+    document.getElementById('reportPre').textContent = snap.markdownReport || '暂无报告';
+  }
+
+  function render() {
+    const snap = state.snapshot;
+    if (!snap) return;
+    renderTopBar(snap);
+    renderRealtime(snap);
+    renderStats(snap);
+    renderStepsTab(snap);
+    renderControl(snap);
+  }
+
+  function resetPollTimer() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (state.pollMs > 0) {
+      pollTimer = setInterval(() => {
+        refreshData();
+      }, state.pollMs);
+    }
+  }
+
+  async function copyText(text, successMsg) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(successMsg);
+      return true;
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try {
+        ok = document.execCommand('copy');
+      } catch {
+        ok = false;
+      }
+      ta.remove();
+      showToast(ok ? successMsg : '沙箱限制剪贴板，请在控制中心复制');
+      return ok;
+    }
+  }
+
+  function buildStepsMarkdownExport(snap) {
+    const { sess, turnsByModel, callsByModel } = getCallRecords(snap);
+    if (!sess) return '';
+    const lines = [
+      `## 会话调用明细: ${sess.title || sess.workspaceName}`,
+      `- 会话总 Token: ${fmtTok(sess.totalTokens)} (${sess.turnCount} 轮 / ${Math.max(sess.traceCallCount || 0, sess.stepCount)} 次调用) · 均速 ${sess.avgTokPerSec || 0} tok/s · 缓存 ${fmtCache(sess.cacheHitPct).text}${sess.points > 0 ? ` · 消耗 ${sess.points} 点算力` : ''}`,
+      '',
+      '| 轮次 | 步数 | 耗时 | 上下文末态 | 净变动 | 缓存 | 估算点数 |',
+      '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ];
+    for (const t of turnsByModel.slice(0, 80)) {
+      lines.push(
+        `| #${t.turn} | ${t.stepCount} | ${fmtDuration(t.durationMs)} | ${fmtTok(t.endContextTokens)} | ${fmtDelta(t.contextDelta)} | ${fmtCache(t.cacheHitPct).text} | ${t.pointsAllocated && t.pointsEst > 0 ? `~${t.pointsEst}点` : '—'} |`,
+      );
+    }
+    if (callsByModel.length) {
+      lines.push('', `> 当前模型筛选下共 ${callsByModel.length} 次底层调用`);
+    }
+    return lines.join('\n');
+  }
+
+  function buildCsvExport(snap) {
+    const { turnsByModel, callsByModel, toolCalls } = getCallRecords(snap);
+    const escCsv = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    if (state.stepsSubTab === 'calls') {
+      const header = ['callKind', 'model', 'promptTokens', 'cachedTokens', 'cacheHitPct', 'completionTokens', 'ttfbMs', 'durationMs', 'tokPerSec', 'finishReason'];
+      const rows = callsByModel.map((c) =>
+        [c.callKindLabel || c.callKind, c.model, c.promptTokens, c.cachedTokens, c.cacheHitPct ?? '', c.completionTokens, c.ttfbMs ?? '', c.durationMs, c.tokPerSec, c.finishReason || '']
+          .map(escCsv)
+          .join(','),
+      );
+      return '\ufeff' + [header.join(','), ...rows].join('\n');
+    }
+    if (state.stepsSubTab === 'tools') {
+      const header = ['toolName', 'serverName', 'isMcp', 'durationMs', 'outputChars', 'success'];
+      const rows = toolCalls.map((t) =>
+        [t.toolName, t.serverName || '', t.isMcp ? 'MCP' : 'builtin', t.durationMs, t.outputChars, t.success !== false]
+          .map(escCsv)
+          .join(','),
+      );
+      return '\ufeff' + [header.join(','), ...rows].join('\n');
+    }
+    const header = ['turn', 'steps', 'durationMs', 'ttfbMs', 'endContextTokens', 'contextDelta', 'promptTokens', 'cachedTokens', 'cacheHitPct', 'completionTokens', 'pointsEst'];
+    const rows = turnsByModel.map((t) =>
+      [t.turn, t.stepCount, t.durationMs, t.ttfbMs ?? '', t.endContextTokens, t.contextDelta, t.promptTokens, t.cachedTokens, t.cacheHitPct ?? '', t.completionTokens, t.pointsEst ?? '']
+        .map(escCsv)
+        .join(','),
+    );
+    return '\ufeff' + [header.join(','), ...rows].join('\n');
+  }
+
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.tab = btn.dataset.tab;
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${state.tab}`));
+    });
+  });
+
+  document.getElementById('sessionSelect').addEventListener('change', (e) => {
+    state.sessionId = e.target.value;
+    state.expandedTurns.clear();
+    state.expandedCalls.clear();
+    state.stepModelFilter = '__all__';
+    refreshData();
+  });
+
+  document.getElementById('refreshBtn').addEventListener('click', () => refreshData());
+
+  document.querySelectorAll('#rangePills .pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.range = btn.dataset.range;
+      refreshData();
+    });
+  });
+
+  document.querySelectorAll('#rankPills .pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.rankKind = btn.dataset.rank;
+      render();
+    });
+  });
+
+  document.querySelectorAll('#stepsSubTabs .pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.stepsSubTab = btn.dataset.subtab;
+      render();
+    });
+  });
+
+  document.getElementById('stepsModelFilter').addEventListener('change', (e) => {
+    state.stepModelFilter = e.target.value || '__all__';
+    render();
+  });
+
+  document.getElementById('stepsMenuBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.getElementById('stepsActionMenu').classList.toggle('open');
+  });
+
+  document.addEventListener('click', () => {
+    document.getElementById('stepsActionMenu').classList.remove('open');
+  });
+
+  document.getElementById('stepsActionMenu').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn || !state.snapshot) return;
+    document.getElementById('stepsActionMenu').classList.remove('open');
+    const action = btn.dataset.action;
+    if (action === 'copy_md') {
+      await copyText(buildStepsMarkdownExport(state.snapshot), '已复制明细 Markdown');
+    } else if (action === 'export_csv') {
+      const csv = buildCsvExport(state.snapshot);
+      try {
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `raccoon-usage-${state.stepsSubTab}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast('已导出 CSV');
+      } catch {
+        await copyText(csv, '已复制 CSV 到剪贴板');
+      }
+    }
+  });
+
+  document.getElementById('turnsThead').addEventListener('click', (e) => {
+    const th = e.target.closest('[data-tsort]');
+    if (!th) return;
+    const key = th.dataset.tsort;
+    if (state.turnSortKey === key) state.turnSortDir = state.turnSortDir === 'desc' ? 'asc' : 'desc';
+    else {
+      state.turnSortKey = key;
+      state.turnSortDir = 'desc';
+    }
+    render();
+  });
+
+  document.getElementById('turnsTbody').addEventListener('click', (e) => {
+    const row = e.target.closest('tr[data-turn]');
+    if (!row) return;
+    const t = Number(row.dataset.turn);
+    if (state.expandedTurns.has(t)) state.expandedTurns.delete(t);
+    else state.expandedTurns.add(t);
+    render();
+  });
+
+  document.getElementById('callsThead').addEventListener('click', (e) => {
+    const th = e.target.closest('[data-csort]');
+    if (!th) return;
+    const key = th.dataset.csort;
+    if (state.callSortKey === key) state.callSortDir = state.callSortDir === 'desc' ? 'asc' : 'desc';
+    else {
+      state.callSortKey = key;
+      state.callSortDir = 'desc';
+    }
+    render();
+  });
+
+  document.getElementById('callsTbody').addEventListener('click', (e) => {
+    const row = e.target.closest('tr[data-callid]');
+    if (!row) return;
+    const cid = row.dataset.callid;
+    if (state.expandedCalls.has(cid)) state.expandedCalls.delete(cid);
+    else state.expandedCalls.add(cid);
+    render();
+  });
+
+  document.getElementById('toolsThead').addEventListener('click', (e) => {
+    const th = e.target.closest('[data-toolsort]');
+    if (!th) return;
+    const key = th.dataset.toolsort;
+    if (state.toolSortKey === key) state.toolSortDir = state.toolSortDir === 'desc' ? 'asc' : 'desc';
+    else {
+      state.toolSortKey = key;
+      state.toolSortDir = 'desc';
+    }
+    render();
+  });
+
+  document.getElementById('stepFilters').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-filter]');
+    if (!btn) return;
+    state.stepFilter = btn.dataset.filter;
+    render();
+  });
+
+  document.getElementById('stepSearch').addEventListener('input', (e) => {
+    state.stepQuery = e.target.value;
+    render();
+  });
+
+  document.querySelectorAll('#summaryMetricPills .pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.summaryMetric = btn.dataset.metric;
+      render();
+    });
+  });
+
+  document.querySelectorAll('#pollPills .pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.pollMs = Number(btn.dataset.poll) || 0;
+      resetPollTimer();
+      render();
+    });
+  });
+
+  document.getElementById('copyReportBtn').addEventListener('click', async () => {
+    const text = state.snapshot?.markdownReport || '';
+    const statusEl = document.getElementById('copyStatus');
+    const ok = await copyText(text, '已复制汇总报告');
+    if (ok) {
+      statusEl.textContent = '已复制到剪贴板';
+      setTimeout(() => {
+        statusEl.textContent = '一键复制当前区间与模型统计报告';
+      }, 2500);
+    }
+  });
+
+  async function init() {
+    resetPollTimer();
+    try {
+      const initRes = await rpcRequest('ui/initialize', {
+        protocolVersion: PROTOCOL_VERSION,
+        appInfo: { name: 'Raccoon Usage Monitor', version: '1.6.3' },
+        appCapabilities: { availableDisplayModes: ['inline'] },
+      });
+      if (initRes?.hostContext?.theme) {
+        applyTheme(initRes.hostContext.theme);
+      }
+      postJsonRpc({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+    } catch {
+      refreshData();
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

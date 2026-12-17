@@ -1,0 +1,2340 @@
+/**
+ * @fileoverview Unified 6-source read-only telemetry collector & aggregator
+ * for Office Raccoon Desktop & Box-Agent.
+ */
+
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  extractTextPreview,
+  hasSqliteSupport,
+  loadTracesAndSyncArchive,
+  readBoxAgentLog,
+  readEnvironmentSources,
+  readLocalChatDb,
+  readLocalStoragePoints,
+  resolveTelemetryRoots,
+} from './sources.mjs';
+
+const parsedFileCache = new Map();
+
+export function resolveBoxAgentHome(env = process.env) {
+  const explicit = String(env?.BOX_AGENT_HOME || '').trim();
+  if (explicit) return path.resolve(explicit);
+  return resolveTelemetryRoots({ env }).boxAgentHome;
+}
+
+function approxTokensFromChars(chars) {
+  const n = Number(chars) || 0;
+  return n > 0 ? Math.max(1, Math.round(n / 3.5)) : 0;
+}
+
+function safeBaseName(cwd) {
+  const clean = String(cwd || '').trim();
+  if (!clean) return 'Unknown Workspace';
+  const base = path.basename(clean);
+  return base || clean;
+}
+
+function sha256Hex(value) {
+  return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function measureContentLength(content) {
+  if (typeof content === 'string') return content.length;
+  if (Array.isArray(content)) {
+    let total = 0;
+    for (const part of content) {
+      if (!part || typeof part !== 'object') continue;
+      if (typeof part.text === 'string') total += part.text.length;
+      else if (typeof part.content === 'string') total += part.content.length;
+      else {
+        try {
+          total += JSON.stringify(part).length;
+        } catch {
+          total += 0;
+        }
+      }
+    }
+    return total;
+  }
+  if (content && typeof content === 'object') {
+    try {
+      return JSON.stringify(content).length;
+    } catch {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+function extractUsageNumbers(usage = {}) {
+  const promptTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0;
+  const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0;
+  const totalTokens =
+    Number(usage.total_tokens ?? promptTokens + completionTokens) || promptTokens + completionTokens;
+
+  const rawCached =
+    usage.prompt_tokens_details?.cached_tokens ??
+    usage.cache_read_input_tokens ??
+    usage.cached_tokens;
+  const numericCached =
+    rawCached !== undefined && rawCached !== null && rawCached !== '' ? Number(rawCached) : NaN;
+  const cacheReported = Number.isFinite(numericCached) && numericCached >= 0;
+  const cachedTokens = cacheReported ? Math.round(numericCached) : 0;
+
+  const reasoningTokens =
+    Number(
+      usage.completion_tokens_details?.reasoning_tokens ??
+        usage.reasoning_tokens ??
+        0,
+    ) || 0;
+
+  return { promptTokens, completionTokens, totalTokens, cachedTokens, cacheReported, reasoningTokens };
+}
+
+function incrementCount(map, name, delta = 1) {
+  if (!name) return;
+  map.set(name, (map.get(name) || 0) + delta);
+}
+
+function topCountList(map, limit = 12) {
+  return Array.from(map.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+    .slice(0, limit);
+}
+
+function calcCacheHitPct(cachedTokens, reportedPromptTokens, cacheReported) {
+  if (!cacheReported) return null;
+  if (reportedPromptTokens <= 0) return cachedTokens > 0 ? 100 : null;
+  return Number(Math.min(100, Math.max(0, (cachedTokens / reportedPromptTokens) * 100)).toFixed(1));
+}
+
+function toPublicStep(s) {
+  return {
+    turn: s.turn,
+    step: s.step,
+    modelRound: s.modelRound,
+    timestamp: s.timestamp,
+    provider: s.provider,
+    model: s.model,
+    tokenLimit: s.tokenLimit,
+    promptTokens: s.promptTokens,
+    completionTokens: s.completionTokens,
+    totalTokens: s.totalTokens,
+    cachedTokens: s.cachedTokens,
+    cacheReported: s.cacheReported,
+    cacheHitPct: s.cacheHitPct,
+    reasoningTokens: s.reasoningTokens,
+    contextTokens: s.contextTokens,
+    contextDelta: s.contextDelta,
+    isCompaction: s.isCompaction,
+    inputTokens: s.inputTokens,
+    outputTokens: s.outputTokens,
+    contextPct: s.contextPct,
+    ttfbMs: s.ttfbMs ?? null,
+    durationMs: s.durationMs,
+    tokPerSec: s.tokPerSec,
+    overallTokPerSec: s.overallTokPerSec ?? s.tokPerSec,
+    callKind: s.callKind || 'main',
+    callKindLabel: s.callKindLabel || '',
+    finishReason: s.finishReason || '',
+    isError: Boolean(s.isError),
+    tools: s.tools,
+    mcpTools: s.mcpTools,
+    promptPreview: s.promptPreview,
+    toolSchemaCount: s.toolSchemaCount,
+    historyTurns: s.historyTurns,
+  };
+}
+
+function allocateSessionPoints(sessionPoints, turnsList) {
+  const pts = Number(sessionPoints) || 0;
+  if (!Array.isArray(turnsList) || turnsList.length === 0) return;
+  if (pts <= 0) {
+    for (const t of turnsList) {
+      t.pointsEst = null;
+      t.pointsAllocated = false;
+    }
+    return;
+  }
+  const weights = turnsList.map((t) =>
+    Math.max(1, (t.promptTokens - (t.cachedTokens || 0)) + (t.completionTokens || 0) * 4),
+  );
+  const weightSum = weights.reduce((a, b) => a + b, 0) || 1;
+  let assignedTenths = 0;
+  const totalTenths = Math.round(pts * 10);
+  for (let i = 0; i < turnsList.length; i += 1) {
+    const tenths =
+      i === turnsList.length - 1
+        ? Math.max(0, totalTenths - assignedTenths)
+        : Math.round((weights[i] / weightSum) * totalTenths);
+    assignedTenths += tenths;
+    turnsList[i].pointsEst = Number((tenths / 10).toFixed(1));
+    turnsList[i].pointsAllocated = true;
+  }
+}
+
+function buildSessionRollups(steps, turnPrompts = {}, defaultTitle = '') {
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
+  let cachedTokens = 0;
+  let reportedCachePromptTokens = 0;
+  let cacheReported = false;
+  let reasoningTokens = 0;
+  let speedTokens = 0;
+  let speedMs = 0;
+  let slowestStepMs = 0;
+  let ttfbSumMs = 0;
+  let ttfbCount = 0;
+  const modelSet = new Set();
+
+  const turnGroupsMap = new Map();
+  const modelMap = new Map();
+
+  for (const s of steps) {
+    promptTokens += s.promptTokens;
+    completionTokens += s.completionTokens;
+    totalTokens += s.totalTokens;
+    cachedTokens += s.cachedTokens;
+    if (s.cacheReported) {
+      cacheReported = true;
+      reportedCachePromptTokens += s.promptTokens;
+    }
+    reasoningTokens += s.reasoningTokens;
+    if (s.durationMs > slowestStepMs) slowestStepMs = s.durationMs;
+    if (typeof s.ttfbMs === 'number' && s.ttfbMs >= 0) {
+      ttfbSumMs += s.ttfbMs;
+      ttfbCount += 1;
+    }
+    const genDurationMs =
+      typeof s.ttfbMs === 'number' && s.ttfbMs > 0 && s.durationMs > s.ttfbMs
+        ? s.durationMs - s.ttfbMs
+        : s.durationMs;
+    if (genDurationMs > 0 && s.completionTokens > 0) {
+      speedTokens += s.completionTokens;
+      speedMs += genDurationMs;
+    }
+    if (s.model && s.model !== 'unknown') modelSet.add(s.model);
+
+    const tKey = s.turn;
+    let tg = turnGroupsMap.get(tKey);
+    if (!tg) {
+      tg = {
+        turn: tKey,
+        promptPreview: s.promptPreview || turnPrompts[tKey] || '',
+        rawSteps: [],
+        startTimestamp: s.timestamp,
+        timestamp: s.timestamp,
+        durationSumMs: 0,
+        ttfbFirstMs: null,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        cachedTokens: 0,
+        reportedCachePromptTokens: 0,
+        cacheReported: false,
+        speedTokens: 0,
+        speedMs: 0,
+        models: new Set(),
+        toolsMap: new Map(),
+        mcpToolsSet: new Set(),
+      };
+      turnGroupsMap.set(tKey, tg);
+    }
+    tg.rawSteps.push(s);
+    if (s.timestamp > 0 && (!tg.startTimestamp || s.timestamp < tg.startTimestamp)) {
+      tg.startTimestamp = s.timestamp;
+    }
+    if (s.timestamp > tg.timestamp) tg.timestamp = s.timestamp;
+    if (s.durationMs > 0) tg.durationSumMs += s.durationMs;
+    if (tg.ttfbFirstMs === null && typeof s.ttfbMs === 'number' && s.ttfbMs >= 0) {
+      tg.ttfbFirstMs = s.ttfbMs;
+    }
+    tg.promptTokens += s.promptTokens;
+    tg.completionTokens += s.completionTokens;
+    tg.totalTokens += s.totalTokens;
+    tg.cachedTokens += s.cachedTokens;
+    if (s.cacheReported) {
+      tg.cacheReported = true;
+      tg.reportedCachePromptTokens += s.promptTokens;
+    }
+    if (genDurationMs > 0 && s.completionTokens > 0) {
+      tg.speedTokens += s.completionTokens;
+      tg.speedMs += genDurationMs;
+    }
+    if (s.model && s.model !== 'unknown') tg.models.add(s.model);
+    for (const tl of s.tools || []) {
+      incrementCount(tg.toolsMap, tl, 1);
+      if (tl.startsWith('mcp__')) tg.mcpToolsSet.add(tl);
+    }
+
+    const mKey = s.model || 'unknown';
+    let mRow = modelMap.get(mKey);
+    if (!mRow) {
+      mRow = {
+        model: mKey,
+        turns: new Set(),
+        steps: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        cachedTokens: 0,
+        reportedCachePromptTokens: 0,
+        cacheReported: false,
+        speedTokens: 0,
+        speedMs: 0,
+        peakTokPerSec: 0,
+        durationMs: 0,
+        toolsMap: new Map(),
+      };
+      modelMap.set(mKey, mRow);
+    }
+    mRow.turns.add(s.turn);
+    mRow.steps += 1;
+    mRow.promptTokens += s.promptTokens;
+    mRow.completionTokens += s.completionTokens;
+    mRow.totalTokens += s.totalTokens;
+    mRow.cachedTokens += s.cachedTokens;
+    if (s.cacheReported) {
+      mRow.cacheReported = true;
+      mRow.reportedCachePromptTokens += s.promptTokens;
+    }
+    if (s.durationMs > 0) mRow.durationMs += s.durationMs;
+    if (genDurationMs > 0 && s.completionTokens > 0) {
+      mRow.speedTokens += s.completionTokens;
+      mRow.speedMs += genDurationMs;
+    }
+    if ((s.tokPerSec || 0) > mRow.peakTokPerSec) mRow.peakTokPerSec = s.tokPerSec;
+    for (const tl of s.tools || []) incrementCount(mRow.toolsMap, tl, 1);
+  }
+
+  let prevTurnEndContext = 0;
+  const turnsList = [];
+  for (const tg of turnGroupsMap.values()) {
+    const firstStep = tg.rawSteps[0];
+    const lastStep = tg.rawSteps[tg.rawSteps.length - 1];
+    const startContextTokens = firstStep?.contextTokens || 0;
+    const endContextTokens = lastStep?.contextTokens || 0;
+    const contextDelta =
+      prevTurnEndContext > 0 ? endContextTokens - prevTurnEndContext : endContextTokens;
+    const hasStepCompaction = tg.rawSteps.some((st) => st.isCompaction);
+    const isCompaction = (prevTurnEndContext > 0 && contextDelta <= -5000) || hasStepCompaction;
+    prevTurnEndContext = endContextTokens;
+
+    const spanMs =
+      tg.timestamp > tg.startTimestamp && tg.startTimestamp > 0
+        ? tg.timestamp - tg.startTimestamp
+        : 0;
+    const durationMs = tg.durationSumMs > 0 ? tg.durationSumMs : spanMs;
+    const avgTokPerSec =
+      tg.speedMs > 0 && tg.speedTokens > 0
+        ? Number((tg.speedTokens / (tg.speedMs / 1000)).toFixed(1))
+        : 0;
+
+    turnsList.push({
+      turn: tg.turn,
+      promptPreview: tg.promptPreview || defaultTitle || `Turn #${tg.turn}`,
+      stepCount: tg.rawSteps.length,
+      startTimestamp: tg.startTimestamp,
+      timestamp: tg.timestamp,
+      durationMs,
+      ttfbMs: tg.ttfbFirstMs,
+      startContextTokens,
+      endContextTokens,
+      contextDelta,
+      isCompaction,
+      promptTokens: tg.promptTokens,
+      completionTokens: tg.completionTokens,
+      totalTokens: tg.totalTokens,
+      cachedTokens: tg.cachedTokens,
+      cacheReported: tg.cacheReported,
+      cacheHitPct: calcCacheHitPct(tg.cachedTokens, tg.reportedCachePromptTokens, tg.cacheReported),
+      avgTokPerSec,
+      pointsEst: null,
+      pointsAllocated: false,
+      models: Array.from(tg.models),
+      topTools: topCountList(tg.toolsMap, 6),
+      mcpTools: Array.from(tg.mcpToolsSet),
+      steps: tg.rawSteps.map(toPublicStep),
+    });
+  }
+
+  const modelBreakdown = Array.from(modelMap.values())
+    .map((m) => ({
+      model: m.model,
+      turns: m.turns.size,
+      steps: m.steps,
+      promptTokens: m.promptTokens,
+      completionTokens: m.completionTokens,
+      totalTokens: m.totalTokens,
+      cachedTokens: m.cachedTokens,
+      cacheReported: m.cacheReported,
+      cacheHitPct: calcCacheHitPct(m.cachedTokens, m.reportedCachePromptTokens, m.cacheReported),
+      avgTokPerSec:
+        m.speedMs > 0 && m.speedTokens > 0
+          ? Number((m.speedTokens / (m.speedMs / 1000)).toFixed(1))
+          : 0,
+      peakTokPerSec: m.peakTokPerSec,
+      durationMs: m.durationMs,
+      topTools: topCountList(m.toolsMap, 5),
+    }))
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const lastStep = steps.length ? steps[steps.length - 1] : null;
+  const avgTokPerSec =
+    speedMs > 0 && speedTokens > 0 ? Number((speedTokens / (speedMs / 1000)).toFixed(1)) : 0;
+  const avgTtfbMs = ttfbCount > 0 ? Math.round(ttfbSumMs / ttfbCount) : null;
+
+  return {
+    lastStep,
+    models: Array.from(modelSet),
+    activeModel: lastStep?.model || 'unknown',
+    tokenLimit: lastStep?.tokenLimit || 0,
+    contextTokens: lastStep?.contextTokens || 0,
+    contextPct: lastStep?.contextPct || 0,
+    lastTokPerSec: lastStep?.tokPerSec || 0,
+    avgTokPerSec,
+    lastTtfbMs: lastStep?.ttfbMs ?? null,
+    avgTtfbMs,
+    lastDurationMs: lastStep?.durationMs || 0,
+    slowestStepMs,
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    cachedTokens,
+    reportedCachePromptTokens,
+    cacheReported,
+    cacheHitPct: calcCacheHitPct(cachedTokens, reportedCachePromptTokens, cacheReported),
+    reasoningTokens,
+    turnsList,
+    modelBreakdown,
+  };
+}
+
+/**
+ * Parse one Box-Agent permanent `session.jsonl` file into privacy-safe telemetry metrics.
+ */
+export function parseSessionFile(filePath, hash) {
+  const stat = fs.statSync(filePath);
+  const sig = `${stat.mtimeMs}:${stat.size}`;
+  const cached = parsedFileCache.get(filePath);
+  if (cached && cached.sig === sig) {
+    return cached.summary;
+  }
+
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const lines = raw.split('\n');
+
+  let sessionId = hash;
+  let title = '';
+  let createdAt = stat.birthtimeMs || stat.mtimeMs;
+  let updatedAt = stat.mtimeMs;
+  let cwd = '';
+
+  const stepHeaders = new Map();
+  const stepContexts = new Map();
+  const stepStarts = new Map();
+  const stepEnds = new Map();
+  const stepTools = new Map();
+  const pendingCalls = new Map();
+  const permToolCalls = [];
+  const pendingUserPrompts = [];
+  const turnPrompts = {};
+  let latestRequestBudget = null;
+  let evictedTotal = 0;
+
+  let cumUserChars = 0;
+  let cumSkillCatalogChars = 0;
+  let cumRuntimeMemoryChars = 0;
+  let cumToolResultChars = 0;
+  let cumPriorReplyChars = 0;
+
+  const toolCounts = new Map();
+  const mcpCounts = new Map();
+  const usedSkills = new Set();
+  const turns = new Set();
+  const steps = [];
+  let toolCallCount = 0;
+  let subAgentCalls = 0;
+  let prevContextTokens = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.includes('"type":"assistant/chunk"')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+
+    const type = obj.type;
+    const t = Number(obj.time) || 0;
+    if (t > updatedAt) updatedAt = t;
+
+    if (type === 'session') {
+      if (obj.id) sessionId = String(obj.id);
+      if (Number(obj.createdAt) > 0) createdAt = Number(obj.createdAt);
+      if (obj.cwd) cwd = String(obj.cwd);
+      continue;
+    }
+
+    const data = obj.data && typeof obj.data === 'object' ? obj.data : {};
+
+    if (type === 'session/title') {
+      const nextTitle = String(data.title || obj.title || '').trim();
+      if (nextTitle) title = nextTitle;
+      continue;
+    }
+
+    if (type === 'skill/change') {
+      const list = Array.isArray(data.skills) ? data.skills : [];
+      for (const sk of list) {
+        const name = String(sk?.name || '').trim();
+        if (name) usedSkills.add(name);
+      }
+      continue;
+    }
+
+    if (type === 'memory/session-preload') {
+      cumRuntimeMemoryChars += measureContentLength(data);
+      continue;
+    }
+
+    if (type === 'user/message') {
+      const len = measureContentLength(data.content);
+      const runtimeKind = String(data.runtime_kind || '');
+      const source = String(data.source || '');
+      if (runtimeKind === 'skill_catalog') {
+        cumSkillCatalogChars += len;
+      } else if (runtimeKind || source === 'runtime') {
+        cumRuntimeMemoryChars += len;
+      } else {
+        cumUserChars += len;
+        const preview = extractTextPreview(data.content);
+        if (preview) {
+          if (data.turn !== undefined && Number(data.turn) > 0) {
+            turnPrompts[Number(data.turn)] = preview;
+          } else {
+            pendingUserPrompts.push(preview);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (type === 'tool/result') {
+      const msg = data.message && typeof data.message === 'object' ? data.message : {};
+      cumToolResultChars += measureContentLength(msg.content ?? data.result ?? '');
+      const cid = String(data.callId || data.tool_call_id || '');
+      if (cid) {
+        const req = pendingCalls.get(cid);
+        const toolName = String(req?.toolName || data.name || data.tool_name || '');
+        const toolId = req?.toolId ?? data.tool_id ?? null;
+        const serverName = req?.serverName ?? data.server_name ?? null;
+        const isMcp = Boolean(
+          req?.isMcp || serverName || (typeof toolId === 'string' && toolId.startsWith('mcp:')),
+        );
+        permToolCalls.push({
+          id: cid,
+          turnId: '',
+          step: req?.step ?? Number(data.step || 0),
+          timestampMs: req?.timestampMs || t,
+          toolName,
+          toolId,
+          serverName,
+          isMcp,
+          parallel: false,
+          durationMs: req?.timestampMs && t >= req.timestampMs ? t - req.timestampMs : 0,
+          success: data.success !== false && !data.error && !data.is_error,
+          error: data.error ? String(data.error).slice(0, 120) : null,
+          outputChars: measureContentLength(msg.content ?? data.result ?? ''),
+        });
+        pendingCalls.delete(cid);
+      }
+      continue;
+    }
+
+    const turn = data.turn;
+    const step = data.step;
+    if (turn !== undefined) turns.add(turn);
+    const key = turn !== undefined && step !== undefined ? `${turn}:${step}` : '';
+
+    if (type === 'turn/start' && turn !== undefined) {
+      const turnNum = Number(turn);
+      turns.add(turnNum);
+      if (!turnPrompts[turnNum] && pendingUserPrompts.length > 0) {
+        turnPrompts[turnNum] = pendingUserPrompts.shift();
+      }
+    } else if (type === 'step/start' && key) {
+      if (t) stepStarts.set(key, t);
+    } else if (type === 'step/end' && key) {
+      if (t) stepEnds.set(key, t);
+    } else if (type === 'request/header' && key) {
+      const header = data.header && typeof data.header === 'object' ? data.header : {};
+      const cfg = header.config && typeof header.config === 'object' ? header.config : {};
+      const systemChars = typeof header.system === 'string' ? header.system.length : 0;
+      const toolsList = Array.isArray(header.tools) ? header.tools : [];
+      let systemToolSchemaChars = 0;
+      let mcpToolSchemaChars = 0;
+      let mcpToolSchemaCount = 0;
+      let systemToolSchemaCount = 0;
+      for (const toolDef of toolsList) {
+        const name = String(toolDef?.name || toolDef?.function?.name || '');
+        let size = 0;
+        try {
+          size = JSON.stringify(toolDef).length;
+        } catch {
+          size = 0;
+        }
+        if (name.startsWith('mcp__')) {
+          mcpToolSchemaChars += size;
+          mcpToolSchemaCount += 1;
+        } else {
+          systemToolSchemaChars += size;
+          systemToolSchemaCount += 1;
+        }
+      }
+      stepHeaders.set(key, {
+        provider: String(cfg.provider || ''),
+        model: String(cfg.model || ''),
+        systemChars,
+        systemToolSchemaChars,
+        mcpToolSchemaChars,
+        toolSchemaCount: toolsList.length,
+        systemToolSchemaCount,
+        mcpToolSchemaCount,
+      });
+    } else if (type === 'request/context' && key) {
+      const ic = data.imageContext || {};
+      const rs = ic.requestSize || {};
+      const bodyBytes = Number(rs.body_bytes || 0);
+      const budgetBytes = Number(rs.budget_bytes || rs.max_body_bytes || 0);
+      const evictedCount = Array.isArray(ic.evicted) ? ic.evicted.length : 0;
+      evictedTotal += evictedCount;
+      if (bodyBytes > 0 || budgetBytes > 0 || evictedTotal > 0) {
+        latestRequestBudget = {
+          bodyBytes,
+          budgetBytes,
+          bodyUsagePct: budgetBytes > 0 ? Number(((bodyBytes / budgetBytes) * 100).toFixed(1)) : 0,
+          imageCount: Number(rs.image_count || 0),
+          evictedTotal,
+        };
+      }
+      stepContexts.set(key, {
+        time: t,
+        provider: String(data.provider || ''),
+        model: String(data.model || ''),
+        tokenLimit: Number(data.tokenLimit) || 0,
+      });
+    } else if (type === 'tool/call') {
+      toolCallCount += 1;
+      const toolName = String(data.name || data.tool || data.toolName || '').trim();
+      const cid = String(data.callId || data.tool_call_id || '');
+      const toolId = data.tool_id || null;
+      const serverName = data.server_name || null;
+      const isMcp = Boolean(
+        serverName || (typeof toolId === 'string' && toolId.startsWith('mcp:')) || toolName.startsWith('mcp__'),
+      );
+      if (cid) {
+        pendingCalls.set(cid, {
+          step: Number(step || 0),
+          timestampMs: t,
+          toolName,
+          toolId,
+          serverName,
+          isMcp,
+        });
+      }
+      if (toolName && key) {
+        const list = stepTools.get(key) || [];
+        list.push(toolName);
+        stepTools.set(key, list);
+        if (toolName === 'sub_agent') subAgentCalls += 1;
+        if (toolName.startsWith('mcp__')) {
+          incrementCount(mcpCounts, toolName, 1);
+        } else {
+          incrementCount(toolCounts, toolName, 1);
+        }
+      }
+    } else if (type === 'assistant/message') {
+      const msg = data.message && typeof data.message === 'object' ? data.message : {};
+      const ctx = data.contextUsage && typeof data.contextUsage === 'object' ? data.contextUsage : {};
+      const hdr = key ? stepHeaders.get(key) : undefined;
+      const reqCtx = key ? stepContexts.get(key) : undefined;
+
+      const turnNum = Number(turn) || 0;
+      if (turnNum > 0 && !turnPrompts[turnNum] && pendingUserPrompts.length > 0) {
+        turnPrompts[turnNum] = pendingUserPrompts.shift();
+      }
+
+      const model = reqCtx?.model || hdr?.model || 'unknown';
+      const provider = reqCtx?.provider || hdr?.provider || '';
+      const tokenLimit = reqCtx?.tokenLimit || 0;
+
+      const {
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        cachedTokens,
+        cacheReported,
+        reasoningTokens,
+      } = extractUsageNumbers(msg.usage || {});
+
+      const contextTokens = Number(ctx.contextTokens ?? (promptTokens + completionTokens)) || 0;
+      const contextDelta =
+        prevContextTokens > 0 ? contextTokens - prevContextTokens : contextTokens;
+      const isCompaction = prevContextTokens > 0 && contextDelta <= -5000;
+      prevContextTokens = contextTokens;
+
+      const inputTokens = Number(ctx.inputTokens ?? promptTokens) || 0;
+      const outputTokens = Number(ctx.outputTokens ?? completionTokens) || 0;
+      const contextPct =
+        tokenLimit > 0 && contextTokens > 0
+          ? Number(Math.min(100, (contextTokens / tokenLimit) * 100).toFixed(1))
+          : 0;
+
+      const reqTime = reqCtx?.time || (key ? stepStarts.get(key) : 0) || 0;
+      const msgTime = t || (key ? stepEnds.get(key) : 0) || 0;
+      const durationMs = reqTime > 0 && msgTime > reqTime ? msgTime - reqTime : 0;
+      const tokPerSec =
+        durationMs > 0 && completionTokens > 0
+          ? Number((completionTokens / (durationMs / 1000)).toFixed(1))
+          : 0;
+
+      const msgTools = Array.isArray(msg.tool_calls)
+        ? msg.tool_calls.map((tc) => tc?.function?.name || tc?.name || '').filter(Boolean)
+        : [];
+      const calledTools = msgTools.length ? msgTools : key ? stepTools.get(key) || [] : [];
+      if (msgTools.length && !(key && stepTools.has(key))) {
+        toolCallCount += msgTools.length;
+        for (const toolName of msgTools) {
+          if (toolName === 'sub_agent') subAgentCalls += 1;
+          if (toolName.startsWith('mcp__')) incrementCount(mcpCounts, toolName, 1);
+          else incrementCount(toolCounts, toolName, 1);
+        }
+      }
+
+      const mcpTools = calledTools.filter((n) => n.startsWith('mcp__'));
+
+      const thinkingChars = typeof msg.thinking === 'string' ? msg.thinking.length : 0;
+      const replyChars = typeof msg.content === 'string' ? msg.content.length : 0;
+      const systemChars = hdr?.systemChars || 0;
+      const systemToolSchemaChars = hdr?.systemToolSchemaChars || 0;
+      const mcpToolSchemaChars = hdr?.mcpToolSchemaChars || 0;
+      const ctxToolCount = ctx.tools && typeof ctx.tools === 'object' ? Object.keys(ctx.tools).length : 0;
+      const toolSchemaCount = hdr?.toolSchemaCount || ctxToolCount;
+
+      const stepCacheHitPct = calcCacheHitPct(cachedTokens, promptTokens, cacheReported);
+
+      steps.push({
+        turn: turnNum,
+        step: Number(step) || steps.length + 1,
+        modelRound: Number(data.modelRound) || 1,
+        timestamp: msgTime || createdAt,
+        provider,
+        model,
+        tokenLimit,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        cachedTokens,
+        cacheReported,
+        cacheHitPct: stepCacheHitPct,
+        reasoningTokens,
+        contextTokens,
+        contextDelta,
+        isCompaction,
+        inputTokens,
+        outputTokens,
+        contextPct,
+        ttfbMs: null,
+        durationMs,
+        tokPerSec,
+        overallTokPerSec: tokPerSec,
+        callKind: 'main',
+        callKindLabel: calledTools.length ? '主调用·工具' : '主回复',
+        finishReason: calledTools.length ? 'tool_calls' : 'stop',
+        isError: false,
+        tools: calledTools,
+        mcpTools,
+        promptPreview: turnPrompts[turnNum] || '',
+        systemTokensEst: approxTokensFromChars(systemChars),
+        systemToolsTokensEst: approxTokensFromChars(systemToolSchemaChars),
+        mcpToolsTokensEst: approxTokensFromChars(mcpToolSchemaChars),
+        skillCatalogTokensEst: approxTokensFromChars(cumSkillCatalogChars),
+        userMsgTokensEst: approxTokensFromChars(cumUserChars),
+        toolResultTokensEst: approxTokensFromChars(cumToolResultChars),
+        runtimeMemoryTokensEst: approxTokensFromChars(cumRuntimeMemoryChars),
+        priorReplyTokensEst: approxTokensFromChars(cumPriorReplyChars),
+        toolSchemaCount,
+        thinkingChars,
+        replyChars,
+        historyTurns: Array.isArray(ctx.history) ? ctx.history.length : 0,
+      });
+
+      cumPriorReplyChars += replyChars + thinkingChars;
+    }
+  }
+
+  const displayTitle = title || safeBaseName(cwd);
+  const rollups = buildSessionRollups(steps, turnPrompts, displayTitle);
+
+  const summary = {
+    id: sessionId,
+    hash,
+    title: displayTitle,
+    cwd,
+    workspaceName: safeBaseName(cwd),
+    createdAt,
+    updatedAt,
+    turnCount: Math.max(turns.size, rollups.turnsList.length),
+    stepCount: steps.length,
+    toolCallCount,
+    subAgentCalls,
+    topTools: topCountList(toolCounts, 10),
+    topMcp: topCountList(mcpCounts, 8),
+    usedSkills: Array.from(usedSkills),
+    turnPrompts,
+    latestRequestBudget,
+    permToolCalls,
+    models: rollups.models,
+    activeModel: rollups.activeModel,
+    tokenLimit: rollups.tokenLimit,
+    contextTokens: rollups.contextTokens,
+    contextPct: rollups.contextPct,
+    lastTokPerSec: rollups.lastTokPerSec,
+    avgTokPerSec: rollups.avgTokPerSec,
+    lastTtfbMs: rollups.lastTtfbMs,
+    avgTtfbMs: rollups.avgTtfbMs,
+    lastDurationMs: rollups.lastDurationMs,
+    slowestStepMs: rollups.slowestStepMs,
+    promptTokens: rollups.promptTokens,
+    completionTokens: rollups.completionTokens,
+    totalTokens: rollups.totalTokens,
+    cachedTokens: rollups.cachedTokens,
+    reportedCachePromptTokens: rollups.reportedCachePromptTokens,
+    cacheReported: rollups.cacheReported,
+    cacheHitPct: rollups.cacheHitPct,
+    reasoningTokens: rollups.reasoningTokens,
+    steps,
+    turnsList: rollups.turnsList,
+    modelBreakdown: rollups.modelBreakdown,
+  };
+
+  parsedFileCache.set(filePath, { sig, summary });
+  return summary;
+}
+
+function buildStepsFromTrace(trace, tokenLimitFallback = 0) {
+  const calls = (trace?.calls || []).filter((c) => !c.isError);
+  if (!calls.length) return [];
+
+  const turnIdToNum = new Map();
+  let nextTurn = 1;
+  const turnStepCounters = new Map();
+  let prevContextTokens = 0;
+  const tokenLimit = trace.meta?.contextWindow || tokenLimitFallback || 0;
+
+  return calls.map((c, idx) => {
+    const tKey = c.turnId || `call:${idx}`;
+    if (!turnIdToNum.has(tKey)) turnIdToNum.set(tKey, nextTurn++);
+    const turnNum = turnIdToNum.get(tKey);
+    const stepNum = (turnStepCounters.get(turnNum) || 0) + 1;
+    turnStepCounters.set(turnNum, stepNum);
+
+    const promptTokens = Number(c.promptTokens || 0);
+    const completionTokens = Number(c.completionTokens || 0);
+    const totalTokens = Number(c.totalTokens || promptTokens + completionTokens);
+    const cachedTokens = Number(c.cachedTokens || 0);
+    const cacheReported = Boolean(c.cacheReported);
+    const contextTokens = promptTokens + completionTokens;
+    const contextDelta =
+      prevContextTokens > 0 ? contextTokens - prevContextTokens : contextTokens;
+    const isCompaction = prevContextTokens > 0 && contextDelta <= -5000;
+    prevContextTokens = contextTokens;
+
+    const tools = Array.isArray(c.tools) ? c.tools : [];
+    const mcpTools = tools.filter((n) => n.startsWith('mcp__'));
+
+    return {
+      turn: turnNum,
+      step: stepNum,
+      modelRound: 1,
+      timestamp: c.timestampMs || trace.updatedAtMs || trace.createdAtMs || 0,
+      provider: c.provider || 'openai',
+      model: c.model || 'unknown',
+      tokenLimit,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      cachedTokens,
+      cacheReported,
+      cacheHitPct: calcCacheHitPct(cachedTokens, promptTokens, cacheReported),
+      reasoningTokens: 0,
+      contextTokens,
+      contextDelta,
+      isCompaction,
+      inputTokens: promptTokens,
+      outputTokens: completionTokens,
+      contextPct:
+        tokenLimit > 0 && contextTokens > 0
+          ? Number(Math.min(100, (contextTokens / tokenLimit) * 100).toFixed(1))
+          : 0,
+      ttfbMs: c.ttfbMs ?? null,
+      durationMs: c.durationMs || 0,
+      tokPerSec: c.tokPerSec || 0,
+      overallTokPerSec: c.overallTokPerSec || c.tokPerSec || 0,
+      callKind: c.callKind || 'main',
+      callKindLabel: c.callKindLabel || '',
+      finishReason: c.finishReason || '',
+      isError: false,
+      tools,
+      mcpTools,
+      promptPreview: (c.turnId && trace.turnInputs?.[c.turnId]) || '',
+      toolSchemaCount: c.toolCount || 0,
+      historyTurns: 0,
+    };
+  });
+}
+
+function buildStepsFromSqlite(sqlSess) {
+  const turns = sqlSess?.turns || [];
+  if (!turns.length) return [];
+  let prevContextTokens = 0;
+  const tokenLimit = sqlSess.contextWindow || 0;
+  const model = sqlSess.model || 'unknown';
+
+  return turns
+    .filter((t) => t.totalTokens > 0 || t.promptTokens > 0 || t.completionTokens > 0)
+    .map((t) => {
+      const m = t.model || model || 'unknown';
+      const contextTokens = t.promptTokens + t.completionTokens;
+      const contextDelta =
+        prevContextTokens > 0 ? contextTokens - prevContextTokens : contextTokens;
+      const isCompaction = prevContextTokens > 0 && contextDelta <= -5000;
+      prevContextTokens = contextTokens;
+      const dur = t.durationMs || 0;
+      const tokSec =
+        dur > 0 && t.completionTokens > 0
+          ? Number((t.completionTokens / (dur / 1000)).toFixed(1))
+          : 0;
+      return {
+        turn: t.turn,
+        step: 1,
+        modelRound: 1,
+        timestamp: t.timestampMs || sqlSess.updatedAtMs || sqlSess.createdAtMs || 0,
+        provider: 'openai',
+        model: m,
+        tokenLimit,
+        promptTokens: t.promptTokens,
+        completionTokens: t.completionTokens,
+        totalTokens: t.totalTokens,
+        cachedTokens: t.cachedTokens,
+        cacheReported: t.cacheReported,
+        cacheHitPct: calcCacheHitPct(t.cachedTokens, t.promptTokens, t.cacheReported),
+        reasoningTokens: 0,
+        contextTokens,
+        contextDelta,
+        isCompaction,
+        inputTokens: t.promptTokens,
+        outputTokens: t.completionTokens,
+        contextPct:
+          tokenLimit > 0 && contextTokens > 0
+            ? Number(Math.min(100, (contextTokens / tokenLimit) * 100).toFixed(1))
+            : 0,
+        ttfbMs: null,
+        durationMs: dur,
+        tokPerSec: tokSec,
+        overallTokPerSec: tokSec,
+        callKind: 'main',
+        callKindLabel: t.toolCalls > 0 ? '主调用·工具' : '主回复',
+        finishReason: 'stop',
+        isError: false,
+        tools: [],
+        mcpTools: [],
+        promptPreview: t.promptPreview || '',
+        toolSchemaCount: 0,
+        historyTurns: 0,
+      };
+    });
+}
+
+function enrichStepsWithTraceAndSqlite(steps, trace, sqlSess) {
+  const cloned = steps.map((s) => ({ ...s }));
+  const mainTraceCalls = (trace?.calls || []).filter((c) => !c.isError && c.callKind === 'main');
+
+  if (mainTraceCalls.length > 0 && cloned.length > 0) {
+    const used = new Set();
+    for (let i = 0; i < cloned.length; i += 1) {
+      const st = cloned[i];
+      let matchedIdx = -1;
+      for (let j = 0; j < mainTraceCalls.length; j += 1) {
+        if (used.has(j)) continue;
+        const tc = mainTraceCalls[j];
+        if (tc.promptTokens === st.promptTokens && tc.completionTokens === st.completionTokens) {
+          matchedIdx = j;
+          break;
+        }
+      }
+      if (matchedIdx < 0 && mainTraceCalls.length === cloned.length && !used.has(i)) {
+        matchedIdx = i;
+      }
+      if (matchedIdx >= 0) {
+        used.add(matchedIdx);
+        const tc = mainTraceCalls[matchedIdx];
+        if (tc.ttfbMs !== null && tc.ttfbMs !== undefined) st.ttfbMs = tc.ttfbMs;
+        if (tc.durationMs > 0) {
+          st.durationMs = tc.durationMs;
+          st.tokPerSec = tc.tokPerSec || st.tokPerSec;
+          st.overallTokPerSec = tc.overallTokPerSec || st.tokPerSec;
+        }
+        if (tc.finishReason) st.finishReason = tc.finishReason;
+        if (tc.callKindLabel) st.callKindLabel = tc.callKindLabel;
+        if (!st.promptPreview && tc.turnId && trace.turnInputs?.[tc.turnId]) {
+          st.promptPreview = trace.turnInputs[tc.turnId];
+        }
+        if (!st.cacheReported && tc.cacheReported) {
+          st.cachedTokens = tc.cachedTokens;
+          st.cacheReported = true;
+          st.cacheHitPct = calcCacheHitPct(tc.cachedTokens, st.promptTokens, true);
+        }
+      }
+    }
+  }
+
+  if (sqlSess?.turns?.length && cloned.length > 0) {
+    const turnStepsMap = new Map();
+    for (const s of cloned) {
+      const arr = turnStepsMap.get(s.turn) || [];
+      arr.push(s);
+      turnStepsMap.set(s.turn, arr);
+    }
+    for (const stTurn of sqlSess.turns) {
+      const tSteps = turnStepsMap.get(stTurn.turn);
+      if (!tSteps || !tSteps.length) continue;
+
+      if (stTurn.promptPreview) {
+        for (const st of tSteps) {
+          if (!st.promptPreview) st.promptPreview = stTurn.promptPreview;
+        }
+      }
+
+      if (stTurn.cacheReported && tSteps.every((s) => !s.cacheReported)) {
+        const turnPromptSum = tSteps.reduce((acc, s) => acc + (s.promptTokens || 0), 0);
+        const totalCached = Math.min(Math.round(stTurn.cachedTokens), turnPromptSum);
+        let assigned = 0;
+        for (let i = 0; i < tSteps.length; i += 1) {
+          const st = tSteps[i];
+          const share =
+            i === tSteps.length - 1
+              ? Math.max(0, totalCached - assigned)
+              : turnPromptSum > 0
+                ? Math.min(
+                    st.promptTokens,
+                    Math.round((st.promptTokens / turnPromptSum) * totalCached),
+                  )
+                : 0;
+          assigned += share;
+          st.cachedTokens = share;
+          st.cacheReported = true;
+          st.cacheHitPct = calcCacheHitPct(share, st.promptTokens, true);
+        }
+      }
+    }
+  }
+
+  return cloned;
+}
+
+function reconcileSessionWithLiveTurns(session, liveTurns) {
+  if (!session || !Array.isArray(liveTurns) || liveTurns.length === 0) return session;
+  if (!session.steps.length) return session;
+
+  const liveByTurn = new Map();
+  for (const lt of liveTurns) {
+    if (!lt || typeof lt !== 'object') continue;
+    const tNum = Number(lt.turn);
+    if (!Number.isSafeInteger(tNum) || tNum < 1) continue;
+    liveByTurn.set(tNum, lt);
+  }
+  if (!liveByTurn.size) return session;
+
+  const clonedSteps = session.steps.map((s) => ({ ...s }));
+  const turnStepsMap = new Map();
+  for (const s of clonedSteps) {
+    const arr = turnStepsMap.get(s.turn) || [];
+    arr.push(s);
+    turnStepsMap.set(s.turn, arr);
+  }
+
+  let changed = false;
+  for (const [tNum, tSteps] of turnStepsMap.entries()) {
+    const lt = liveByTurn.get(tNum);
+    if (!lt) continue;
+
+    if (
+      typeof lt.cachedTokens === 'number' &&
+      Number.isFinite(lt.cachedTokens) &&
+      lt.cachedTokens >= 0 &&
+      tSteps.every((s) => !s.cacheReported)
+    ) {
+      const turnPromptSum = tSteps.reduce((acc, s) => acc + (s.promptTokens || 0), 0);
+      const totalCached = Math.min(Math.round(lt.cachedTokens), turnPromptSum);
+      let assigned = 0;
+      for (let i = 0; i < tSteps.length; i += 1) {
+        const st = tSteps[i];
+        const share =
+          i === tSteps.length - 1
+            ? Math.max(0, totalCached - assigned)
+            : turnPromptSum > 0
+              ? Math.min(
+                  st.promptTokens,
+                  Math.round((st.promptTokens / turnPromptSum) * totalCached),
+                )
+              : 0;
+        assigned += share;
+        st.cachedTokens = share;
+        st.cacheReported = true;
+        st.cacheHitPct = calcCacheHitPct(share, st.promptTokens, true);
+      }
+      changed = true;
+    }
+
+    if (
+      typeof lt.durationMs === 'number' &&
+      Number.isFinite(lt.durationMs) &&
+      lt.durationMs > 0 &&
+      tSteps.length === 1 &&
+      tSteps[0].durationMs <= 0
+    ) {
+      const st = tSteps[0];
+      st.durationMs = Math.round(lt.durationMs);
+      st.tokPerSec =
+        st.durationMs > 0 && st.completionTokens > 0
+          ? Number((st.completionTokens / (st.durationMs / 1000)).toFixed(1))
+          : st.tokPerSec;
+      st.overallTokPerSec = st.tokPerSec;
+      changed = true;
+    }
+  }
+
+  if (!changed) return session;
+  const rollups = buildSessionRollups(clonedSteps, session.turnPrompts || {}, session.title);
+  allocateSessionPoints(session.points, rollups.turnsList);
+  return {
+    ...session,
+    steps: clonedSteps,
+    models: rollups.models,
+    activeModel: rollups.activeModel,
+    tokenLimit: rollups.tokenLimit || session.tokenLimit,
+    contextTokens: rollups.contextTokens,
+    contextPct: rollups.contextPct,
+    lastTokPerSec: rollups.lastTokPerSec,
+    avgTokPerSec: rollups.avgTokPerSec,
+    lastTtfbMs: rollups.lastTtfbMs,
+    avgTtfbMs: rollups.avgTtfbMs,
+    lastDurationMs: rollups.lastDurationMs,
+    slowestStepMs: rollups.slowestStepMs,
+    promptTokens: rollups.promptTokens,
+    completionTokens: rollups.completionTokens,
+    totalTokens: rollups.totalTokens,
+    cachedTokens: rollups.cachedTokens,
+    reportedCachePromptTokens: rollups.reportedCachePromptTokens,
+    cacheReported: rollups.cacheReported,
+    cacheHitPct: rollups.cacheHitPct,
+    reasoningTokens: rollups.reasoningTokens,
+    turnsList: rollups.turnsList,
+    modelBreakdown: rollups.modelBreakdown,
+  };
+}
+
+function buildEphemeralSessionFromLiveTurns(sessionId, liveTurns, lsPoints, envData, nowMs) {
+  if (!sessionId || !Array.isArray(liveTurns) || !liveTurns.length) return null;
+  const valid = liveTurns
+    .filter((lt) => lt && typeof lt === 'object' && Number.isSafeInteger(Number(lt.turn)) && Number(lt.turn) >= 1)
+    .sort((a, b) => Number(a.turn) - Number(b.turn));
+  if (!valid.length) return null;
+
+  const steps = [];
+  for (const lt of valid) {
+    const promptTokens = Math.max(0, Math.round(Number(lt.promptTokens) || 0));
+    const completionTokens = Math.max(0, Math.round(Number(lt.completionTokens) || 0));
+    const cacheReported =
+      typeof lt.cachedTokens === 'number' && Number.isFinite(lt.cachedTokens) && lt.cachedTokens >= 0;
+    const cachedTokens = cacheReported ? Math.min(promptTokens, Math.round(lt.cachedTokens)) : 0;
+    if (promptTokens <= 0 && completionTokens <= 0 && !cacheReported) continue;
+
+    const durationMs =
+      typeof lt.durationMs === 'number' && Number.isFinite(lt.durationMs) && lt.durationMs > 0
+        ? Math.round(lt.durationMs)
+        : 0;
+    const tokPerSec =
+      durationMs > 0 && completionTokens > 0
+        ? Number((completionTokens / (durationMs / 1000)).toFixed(1))
+        : 0;
+    steps.push({
+      id: `${sessionId}:live:t${Number(lt.turn)}`,
+      timestamp: nowMs,
+      turn: Number(lt.turn),
+      step: 1,
+      model: (typeof lt.model === 'string' && lt.model.trim()) || envData.defaultModel || 'unknown',
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      cachedTokens,
+      cacheReported,
+      cacheHitPct: calcCacheHitPct(cachedTokens, promptTokens, cacheReported),
+      durationMs,
+      ttfbMs: null,
+      genMs: 0,
+      tokPerSec,
+      overallTokPerSec: tokPerSec,
+      tools: [],
+      reasoningTokens: 0,
+      contextTokens: promptTokens,
+      tokenLimit: 0,
+      contextPct: 0,
+    });
+  }
+  if (!steps.length) return null;
+
+  const rollups = buildSessionRollups(steps, {}, '当前会话');
+  const points = Number(lsPoints.pointsBySession?.[sessionId] || 0);
+  const pointsExact = Boolean(
+    lsPoints.exactBySession && Object.prototype.hasOwnProperty.call(lsPoints.exactBySession, sessionId),
+  );
+  allocateSessionPoints(points, rollups.turnsList);
+
+  return {
+    id: sessionId,
+    acpSessionId: '',
+    hash: sha256Hex(sessionId),
+    title: '当前会话',
+    cwd: '',
+    workspaceName: '',
+    chatType: 'local_agent',
+    modelLabel: '',
+    routingMode: '',
+    executionProfile: '',
+    traceSource: 'live_memory',
+    points,
+    pointsExact,
+    createdAt: nowMs,
+    updatedAt: nowMs,
+    turnCount: rollups.turnsList.length,
+    stepCount: steps.length,
+    toolCallCount: 0,
+    subAgentCalls: 0,
+    topTools: [],
+    topMcp: [],
+    usedSkills: [],
+    turnPrompts: {},
+    traceCalls: [],
+    toolCalls: [],
+    traceErrors: [],
+    completionChecks: [],
+    routingEvents: [],
+    routingCount: 0,
+    fingerprint: null,
+    traceMeta: null,
+    latestMainTraceCall: null,
+    latestRequestBudget: null,
+    models: rollups.models,
+    activeModel: rollups.activeModel,
+    tokenLimit: 0,
+    compactLimitTokens: 0,
+    contextTokens: rollups.contextTokens,
+    contextPct: 0,
+    lastTokPerSec: rollups.lastTokPerSec,
+    avgTokPerSec: rollups.avgTokPerSec,
+    lastTtfbMs: rollups.lastTtfbMs,
+    avgTtfbMs: rollups.avgTtfbMs,
+    lastDurationMs: rollups.lastDurationMs,
+    slowestStepMs: rollups.slowestStepMs,
+    promptTokens: rollups.promptTokens,
+    completionTokens: rollups.completionTokens,
+    totalTokens: rollups.totalTokens,
+    cachedTokens: rollups.cachedTokens,
+    reportedCachePromptTokens: rollups.reportedCachePromptTokens,
+    cacheReported: rollups.cacheReported,
+    cacheHitPct: rollups.cacheHitPct,
+    reasoningTokens: rollups.reasoningTokens,
+    steps,
+    turnsList: rollups.turnsList,
+    modelBreakdown: rollups.modelBreakdown,
+  };
+}
+
+function resolveRangeStartMs(range, nowMs) {
+  const d = new Date(nowMs);
+  if (range === 'today') {
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  }
+  if (range === '7d') {
+    return nowMs - 7 * 24 * 60 * 60 * 1000;
+  }
+  if (range === '30d') {
+    return nowMs - 30 * 24 * 60 * 60 * 1000;
+  }
+  return 0;
+}
+
+function dayKey(ts) {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function allocateInputSegments(inputTokens, weights) {
+  if (inputTokens <= 0) {
+    return Object.fromEntries(weights.map(([k]) => [k, 0]));
+  }
+  const out = {};
+  const sum = weights.reduce((acc, [, v]) => acc + v, 0);
+  if (sum <= 0) {
+    for (const [k] of weights) out[k] = 0;
+    out.user_messages = inputTokens;
+    return out;
+  }
+  let assigned = 0;
+  for (let i = 0; i < weights.length; i += 1) {
+    const [k, w] = weights[i];
+    if (sum > inputTokens) {
+      const scaled =
+        i === weights.length - 1
+          ? Math.max(0, inputTokens - assigned)
+          : Math.round((w / sum) * inputTokens);
+      out[k] = scaled;
+      assigned += scaled;
+    } else {
+      out[k] = w;
+      assigned += w;
+    }
+  }
+  if (assigned < inputTokens) {
+    const diff = inputTokens - assigned;
+    const preferTool = (out.tool_results || 0) > 0;
+    if (preferTool) out.tool_results += diff;
+    else out.user_messages = (out.user_messages || 0) + diff;
+  }
+  return out;
+}
+
+function buildContextBreakdown(step, latestMainTraceCall = null, fingerprint = null, traceMeta = null, tokenLimitOverride = 0) {
+  const limit = tokenLimitOverride || traceMeta?.contextWindow || step?.tokenLimit || 0;
+  const compactLimitTokens = Number(traceMeta?.contextTokenLimit || 0);
+  const compactLimitPct =
+    compactLimitTokens > 0 && limit > 0 ? Number(((compactLimitTokens / limit) * 100).toFixed(1)) : null;
+
+  if (latestMainTraceCall && latestMainTraceCall.promptTokens > 0) {
+    const rc = latestMainTraceCall.roleChars || {};
+    const promptTokens = latestMainTraceCall.promptTokens;
+    const completionTokens = latestMainTraceCall.completionTokens || 0;
+    const total = promptTokens + completionTokens;
+    const sysW = Number(rc.system || 0);
+    const nativeToolW = Number(latestMainTraceCall.nativeToolChars || 0);
+    const mcpToolW = Number(latestMainTraceCall.mcpToolChars || 0);
+    const userW = Number(rc.user || 0);
+    const assistantW = Number(rc.assistant || 0);
+    const toolResW = Number(rc.tool || 0);
+    const totalW = sysW + nativeToolW + mcpToolW + userW + assistantW + toolResW;
+
+    if (totalW > 0) {
+      const alloc = (w) => (w > 0 ? Math.round((promptTokens * w) / totalW) : 0);
+      const charSum = (latestMainTraceCall.thinkChars || 0) + (latestMainTraceCall.replyChars || 0);
+      const thinkTokens =
+        completionTokens > 0 && charSum > 0
+          ? Math.round((completionTokens * latestMainTraceCall.thinkChars) / charSum)
+          : 0;
+      const replyTokens = Math.max(0, completionTokens - thinkTokens);
+      const freeTokens = limit > 0 ? Math.max(0, limit - total) : 0;
+
+      const segments = [
+        { key: 'tool_results', label: '工具返回', tokens: alloc(toolResW), color: '#10b981' },
+        { key: 'assistant_reply', label: '模型回复与历史', tokens: alloc(assistantW) + replyTokens, color: '#3b82f6' },
+        { key: 'thinking', label: '本轮思考', tokens: thinkTokens, color: '#a855f7' },
+        { key: 'system_tools', label: '内置工具', tokens: alloc(nativeToolW), color: '#f59e0b' },
+        { key: 'system', label: '系统提示词', tokens: alloc(sysW), color: '#06b6d4' },
+        { key: 'mcp_tools', label: 'MCP 工具', tokens: alloc(mcpToolW), color: '#ec4899' },
+        { key: 'user_messages', label: '用户输入', tokens: alloc(userW), color: '#8b5cf6' },
+      ];
+      if (limit > 0) {
+        segments.push({ key: 'free', label: '剩余空间', tokens: freeTokens, color: '#cbd5e1' });
+      }
+      return {
+        total,
+        limit,
+        pct: limit > 0 ? Number(Math.min(100, (total / limit) * 100).toFixed(1)) : 0,
+        toolSchemaCount: latestMainTraceCall.toolCount || step?.toolSchemaCount || 0,
+        mcpToolCount: latestMainTraceCall.mcpToolCount || fingerprint?.mcpToolCount || 0,
+        historyTurns: step?.historyTurns || 0,
+        compactLimitTokens,
+        compactLimitPct,
+        remainingToCompactTokens:
+          compactLimitTokens > 0 ? Math.max(0, compactLimitTokens - promptTokens) : null,
+        fromTrace: true,
+        segments,
+      };
+    }
+  }
+
+  if (!step) {
+    return {
+      total: 0,
+      limit,
+      pct: 0,
+      toolSchemaCount: 0,
+      mcpToolCount: 0,
+      historyTurns: 0,
+      compactLimitTokens,
+      compactLimitPct,
+      remainingToCompactTokens: null,
+      fromTrace: false,
+      segments: [],
+    };
+  }
+  const inputTokens = step.inputTokens || step.promptTokens || 0;
+  const outputTokens = step.outputTokens || step.completionTokens || 0;
+  const contextTotal = step.contextTokens || inputTokens + outputTokens;
+
+  const alloc = allocateInputSegments(inputTokens, [
+    ['system', step.systemTokensEst || approxTokensFromChars(fingerprint?.systemPromptChars || 0)],
+    ['system_tools', step.systemToolsTokensEst || 0],
+    ['mcp_tools', step.mcpToolsTokensEst || 0],
+    ['skills', step.skillCatalogTokensEst || 0],
+    ['runtime_memory', step.runtimeMemoryTokensEst || 0],
+    ['tool_results', step.toolResultTokensEst || 0],
+    ['user_messages', step.userMsgTokensEst || 0],
+    ['prior_reply', step.priorReplyTokensEst || 0],
+  ]);
+
+  const assistantTokens = (alloc.prior_reply || 0) + outputTokens;
+  const freeTokens = limit > 0 ? Math.max(0, limit - contextTotal) : 0;
+
+  const segments = [
+    { key: 'tool_results', label: '工具结果', tokens: alloc.tool_results || 0, color: '#10b981' },
+    { key: 'assistant_reply', label: '模型回复', tokens: assistantTokens, color: '#3b82f6' },
+    { key: 'system_tools', label: '系统工具', tokens: alloc.system_tools || 0, color: '#f59e0b' },
+    { key: 'system', label: '系统提示词', tokens: alloc.system || 0, color: '#06b6d4' },
+    { key: 'skills', label: 'Skill 目录', tokens: alloc.skills || 0, color: '#84cc16' },
+    { key: 'mcp_tools', label: 'MCP 工具', tokens: alloc.mcp_tools || 0, color: '#ec4899' },
+    { key: 'user_messages', label: '用户消息', tokens: alloc.user_messages || 0, color: '#8b5cf6' },
+    { key: 'runtime_memory', label: '运行时/记忆', tokens: alloc.runtime_memory || 0, color: '#ef4444' },
+  ];
+
+  if (limit > 0) {
+    segments.push({ key: 'free', label: '剩余空间', tokens: freeTokens, color: '#cbd5e1' });
+  }
+
+  return {
+    total: contextTotal,
+    limit,
+    pct: step.contextPct || (limit > 0 && contextTotal > 0 ? Number(Math.min(100, (contextTotal / limit) * 100).toFixed(1)) : 0),
+    toolSchemaCount: step.toolSchemaCount || fingerprint?.toolCount || 0,
+    mcpToolCount: fingerprint?.mcpToolCount || 0,
+    historyTurns: step.historyTurns || 0,
+    compactLimitTokens,
+    compactLimitPct,
+    remainingToCompactTokens:
+      compactLimitTokens > 0 ? Math.max(0, compactLimitTokens - inputTokens) : null,
+    fromTrace: false,
+    segments,
+  };
+}
+
+function loadPermanentIndex(permDirs) {
+  const byKey = new Map();
+  const list = [];
+
+  for (const sessionsDir of permDirs || []) {
+    let entries;
+    try {
+      entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const sessionFile = path.join(sessionsDir, entry.name, 'session.jsonl');
+      if (!fs.existsSync(sessionFile)) continue;
+      try {
+        const parsed = parseSessionFile(sessionFile, entry.name);
+        list.push(parsed);
+        if (parsed.id && !byKey.has(parsed.id)) byKey.set(parsed.id, parsed);
+        if (parsed.hash && !byKey.has(parsed.hash)) byKey.set(parsed.hash, parsed);
+        if (parsed.id) {
+          const h = sha256Hex(parsed.id);
+          if (!byKey.has(h)) byKey.set(h, parsed);
+        }
+      } catch {
+        // skip corrupted session
+      }
+    }
+  }
+
+  return {
+    list,
+    find(...candidates) {
+      for (const c of candidates) {
+        if (!c) continue;
+        if (byKey.has(c)) return byKey.get(c);
+        const h = sha256Hex(c);
+        if (byKey.has(h)) return byKey.get(h);
+      }
+      return null;
+    },
+  };
+}
+
+/**
+ * Scan all 6 local telemetry sources and build a unified snapshot.
+ */
+export function buildDashboardSnapshot({
+  range = '7d',
+  sessionId = '',
+  liveTurns = undefined,
+  sessionPoints = undefined,
+  boxAgentHome = '',
+  raccoonRoot = '',
+  dataDir = '',
+  nowMs = Date.now(),
+} = {}) {
+  const validRange = ['today', '7d', '30d', 'all'].includes(range) ? range : '7d';
+  const roots = resolveTelemetryRoots({ boxAgentHome, raccoonRoot, dataDir });
+  const chatDb = readLocalChatDb(roots.chatDbPath);
+  const traceCatalog = loadTracesAndSyncArchive(roots.traceDirs, roots.traceArchivePath, nowMs);
+  const permIndex = loadPermanentIndex(roots.permSessionsDirs);
+  const hostExactPoints =
+    sessionId && typeof sessionPoints === 'number' && Number.isFinite(sessionPoints) && sessionPoints >= 0
+      ? { sessionId, points: Number(sessionPoints) }
+      : null;
+  const lsPoints = readLocalStoragePoints(roots.leveldbDir, roots.pointsLedgerPath, hostExactPoints);
+  const logData = readBoxAgentLog(roots.boxAgentLogPath);
+  const envData = readEnvironmentSources(roots.modelBindingPath, roots.memoryDbPath);
+
+  const sessions = [];
+  const claimedPermHashes = new Set();
+  const claimedIds = new Set();
+
+  // 1. Primary Index: local-chat.sqlite3 sessions fused with Trace + Permanent JSONL
+  for (const sqlSess of chatDb.sessions) {
+    const candidates = [sqlSess.acpSessionId, sqlSess.runtimeSessionId, sqlSess.id].filter(Boolean);
+    const traceRes = traceCatalog.resolveTrace(...candidates);
+    const trace = traceRes.trace;
+    const perm = permIndex.find(...candidates);
+
+    if (perm?.hash) claimedPermHashes.add(perm.hash);
+    if (perm?.id) claimedIds.add(perm.id);
+    claimedIds.add(sqlSess.id);
+    if (sqlSess.acpSessionId) claimedIds.add(sqlSess.acpSessionId);
+
+    let steps = [];
+    if (perm && perm.steps.length > 0) {
+      steps = enrichStepsWithTraceAndSqlite(perm.steps, trace, sqlSess);
+    } else if (trace && trace.calls.some((c) => !c.isError)) {
+      steps = buildStepsFromTrace(trace, sqlSess.contextWindow);
+    } else if (sqlSess.turns.length > 0) {
+      steps = buildStepsFromSqlite(sqlSess);
+    }
+
+    const tokenLimit =
+      trace?.meta?.contextWindow || sqlSess.contextWindow || perm?.tokenLimit || 0;
+    for (const st of steps) {
+      if (!st.tokenLimit && tokenLimit > 0) {
+        st.tokenLimit = tokenLimit;
+        st.contextPct =
+          st.contextTokens > 0
+            ? Number(Math.min(100, (st.contextTokens / tokenLimit) * 100).toFixed(1))
+            : 0;
+      }
+    }
+
+    const turnPrompts = { ...(perm?.turnPrompts || {}) };
+    for (const st of sqlSess.turns) {
+      if (st.promptPreview && !turnPrompts[st.turn]) turnPrompts[st.turn] = st.promptPreview;
+    }
+
+    const workspaceDir =
+      sqlSess.workspaceDir || trace?.meta?.workspace || perm?.cwd || '';
+    const displayTitle = sqlSess.title || perm?.title || safeBaseName(workspaceDir);
+    const rollups = buildSessionRollups(steps, turnPrompts, displayTitle);
+
+    const traceToolCalls = trace?.toolCalls?.length
+      ? trace.toolCalls
+      : perm?.permToolCalls || [];
+    const fp =
+      (sqlSess.acpSessionId && logData.fingerprintsBySession.get(sqlSess.acpSessionId)) ||
+      logData.fingerprintsBySession.get(sqlSess.id) ||
+      null;
+
+    const toolCounts = new Map();
+    const mcpCounts = new Map();
+    for (const tc of traceToolCalls) {
+      if (!tc.toolName) continue;
+      if (tc.isMcp || tc.toolName.startsWith('mcp__')) incrementCount(mcpCounts, tc.toolName, 1);
+      else incrementCount(toolCounts, tc.toolName, 1);
+    }
+    const topTools = toolCounts.size ? topCountList(toolCounts, 10) : perm?.topTools || [];
+    const topMcp = mcpCounts.size ? topCountList(mcpCounts, 8) : perm?.topMcp || [];
+    const usedSkills = Array.from(
+      new Set([...(perm?.usedSkills || []), ...(fp?.filteredSkills || [])]),
+    );
+
+    const sessPointsExact = Boolean(
+      lsPoints.exactBySession && Object.prototype.hasOwnProperty.call(lsPoints.exactBySession, sqlSess.id),
+    );
+    const sessPoints = Number(lsPoints.pointsBySession?.[sqlSess.id] || 0);
+    allocateSessionPoints(sessPoints, rollups.turnsList);
+
+    const traceCalls = (trace?.calls || []).map((tc) => ({
+      callId: tc.callId,
+      turnId: tc.turnId,
+      step: tc.step,
+      timestamp: tc.timestampMs,
+      model: tc.model,
+      provider: tc.provider,
+      callKind: tc.callKind,
+      callKindLabel: tc.callKindLabel,
+      hasToolCalls: tc.hasToolCalls,
+      toolCallCount: tc.toolCallCount,
+      tools: tc.tools || [],
+      finishReason: tc.finishReason,
+      isError: tc.isError,
+      errorType: tc.errorType || '',
+      promptTokens: tc.promptTokens,
+      cachedTokens: tc.cachedTokens,
+      cacheReported: tc.cacheReported,
+      cacheHitPct: tc.cacheHitPct,
+      completionTokens: tc.completionTokens,
+      totalTokens: tc.totalTokens,
+      ttfbMs: tc.ttfbMs,
+      durationMs: tc.durationMs,
+      genMs: tc.genMs,
+      tokPerSec: tc.tokPerSec,
+      overallTokPerSec: tc.overallTokPerSec,
+      roleChars: tc.roleChars,
+      nativeToolChars: tc.nativeToolChars,
+      mcpToolChars: tc.mcpToolChars,
+      toolCount: tc.toolCount,
+      mcpToolCount: tc.mcpToolCount,
+      thinkChars: tc.thinkChars,
+      replyChars: tc.replyChars,
+      bodyBytes: tc.bodyBytes,
+      imageCount: tc.imageCount,
+    }));
+
+    const latestMainTraceCall =
+      [...traceCalls].reverse().find((c) => !c.isError && c.callKind === 'main') || null;
+
+    sessions.push({
+      id: sqlSess.id,
+      acpSessionId: sqlSess.acpSessionId || trace?.meta?.acpSessionId || '',
+      hash: perm?.hash || sha256Hex(sqlSess.id),
+      title: displayTitle,
+      cwd: workspaceDir,
+      workspaceName: safeBaseName(workspaceDir),
+      chatType: sqlSess.chatType,
+      modelLabel: sqlSess.modelLabel,
+      routingMode: sqlSess.routingMode,
+      executionProfile: trace?.meta?.executionProfile || '',
+      traceSource: traceRes.source || (perm ? 'permanent' : 'sqlite'),
+      points: sessPoints,
+      pointsExact: sessPointsExact,
+      createdAt: sqlSess.createdAtMs || perm?.createdAt || trace?.createdAtMs || nowMs,
+      updatedAt:
+        Math.max(
+          sqlSess.lastChattedAtMs || 0,
+          sqlSess.updatedAtMs || 0,
+          perm?.updatedAt || 0,
+          trace?.updatedAtMs || 0,
+        ) || nowMs,
+      turnCount: Math.max(
+        rollups.turnsList.length,
+        sqlSess.turns.length,
+        perm?.turnCount || 0,
+      ),
+      stepCount: steps.length,
+      toolCallCount: Math.max(traceToolCalls.length, perm?.toolCallCount || 0),
+      subAgentCalls: perm?.subAgentCalls || 0,
+      topTools,
+      topMcp,
+      usedSkills,
+      turnPrompts,
+      traceCalls,
+      toolCalls: traceToolCalls,
+      traceErrors: trace?.errors || [],
+      completionChecks: trace?.completionChecks || [],
+      routingEvents: trace?.routingEvents || [],
+      routingCount: trace?.routingCount || 0,
+      fingerprint: fp,
+      traceMeta: trace?.meta || null,
+      latestMainTraceCall,
+      latestRequestBudget: perm?.latestRequestBudget || null,
+      models: rollups.models.length
+        ? rollups.models
+        : sqlSess.model
+          ? [sqlSess.model]
+          : [],
+      activeModel:
+        rollups.activeModel !== 'unknown'
+          ? rollups.activeModel
+          : sqlSess.model || envData.defaultModel || 'unknown',
+      tokenLimit,
+      compactLimitTokens: trace?.meta?.contextTokenLimit || 0,
+      contextTokens: rollups.contextTokens,
+      contextPct: rollups.contextPct,
+      lastTokPerSec: rollups.lastTokPerSec,
+      avgTokPerSec: rollups.avgTokPerSec,
+      lastTtfbMs: rollups.lastTtfbMs,
+      avgTtfbMs: rollups.avgTtfbMs,
+      lastDurationMs: rollups.lastDurationMs,
+      slowestStepMs: rollups.slowestStepMs,
+      promptTokens: rollups.promptTokens,
+      completionTokens: rollups.completionTokens,
+      totalTokens: rollups.totalTokens,
+      cachedTokens: rollups.cachedTokens,
+      reportedCachePromptTokens: rollups.reportedCachePromptTokens,
+      cacheReported: rollups.cacheReported,
+      cacheHitPct: rollups.cacheHitPct,
+      reasoningTokens: rollups.reasoningTokens,
+      steps,
+      turnsList: rollups.turnsList,
+      modelBreakdown: rollups.modelBreakdown,
+    });
+  }
+
+  // 2. Fallback: Standalone permanent session.jsonl sessions not present in local-chat.sqlite3
+  for (const perm of permIndex.list) {
+    if (claimedPermHashes.has(perm.hash) || claimedIds.has(perm.id)) continue;
+    const traceRes = traceCatalog.resolveTrace(perm.id, perm.hash);
+    const trace = traceRes.trace;
+    const steps = trace
+      ? enrichStepsWithTraceAndSqlite(perm.steps, trace, null)
+      : perm.steps;
+    const rollups = buildSessionRollups(steps, perm.turnPrompts, perm.title);
+    const permPointsExact = Boolean(
+      lsPoints.exactBySession && Object.prototype.hasOwnProperty.call(lsPoints.exactBySession, perm.id),
+    );
+    const permPoints = Number(lsPoints.pointsBySession?.[perm.id] || 0);
+    allocateSessionPoints(permPoints, rollups.turnsList);
+    const traceCalls = (trace?.calls || []).map((tc) => ({
+      ...tc,
+      timestamp: tc.timestampMs,
+    }));
+    const latestMainTraceCall =
+      [...traceCalls].reverse().find((c) => !c.isError && c.callKind === 'main') || null;
+    const traceToolCalls = trace?.toolCalls?.length ? trace.toolCalls : perm.permToolCalls || [];
+
+    sessions.push({
+      id: perm.id,
+      acpSessionId: trace?.meta?.acpSessionId || perm.id,
+      hash: perm.hash,
+      title: perm.title,
+      cwd: perm.cwd,
+      workspaceName: perm.workspaceName,
+      chatType: 'local_agent',
+      modelLabel: '',
+      routingMode: '',
+      executionProfile: trace?.meta?.executionProfile || '',
+      traceSource: traceRes.source || 'permanent',
+      points: permPoints,
+      pointsExact: permPointsExact,
+      createdAt: perm.createdAt,
+      updatedAt: Math.max(perm.updatedAt, trace?.updatedAtMs || 0),
+      turnCount: perm.turnCount,
+      stepCount: steps.length,
+      toolCallCount: Math.max(traceToolCalls.length, perm.toolCallCount),
+      subAgentCalls: perm.subAgentCalls,
+      topTools: perm.topTools,
+      topMcp: perm.topMcp,
+      usedSkills: perm.usedSkills,
+      turnPrompts: perm.turnPrompts,
+      traceCalls,
+      toolCalls: traceToolCalls,
+      traceErrors: trace?.errors || [],
+      completionChecks: trace?.completionChecks || [],
+      routingEvents: trace?.routingEvents || [],
+      routingCount: trace?.routingCount || 0,
+      fingerprint: logData.fingerprintsBySession.get(perm.id) || null,
+      traceMeta: trace?.meta || null,
+      latestMainTraceCall,
+      latestRequestBudget: perm.latestRequestBudget || null,
+      models: rollups.models,
+      activeModel: rollups.activeModel,
+      tokenLimit: trace?.meta?.contextWindow || rollups.tokenLimit,
+      compactLimitTokens: trace?.meta?.contextTokenLimit || 0,
+      contextTokens: rollups.contextTokens,
+      contextPct: rollups.contextPct,
+      lastTokPerSec: rollups.lastTokPerSec,
+      avgTokPerSec: rollups.avgTokPerSec,
+      lastTtfbMs: rollups.lastTtfbMs,
+      avgTtfbMs: rollups.avgTtfbMs,
+      lastDurationMs: rollups.lastDurationMs,
+      slowestStepMs: rollups.slowestStepMs,
+      promptTokens: rollups.promptTokens,
+      completionTokens: rollups.completionTokens,
+      totalTokens: rollups.totalTokens,
+      cachedTokens: rollups.cachedTokens,
+      reportedCachePromptTokens: rollups.reportedCachePromptTokens,
+      cacheReported: rollups.cacheReported,
+      cacheHitPct: rollups.cacheHitPct,
+      reasoningTokens: rollups.reasoningTokens,
+      steps,
+      turnsList: rollups.turnsList,
+      modelBreakdown: rollups.modelBreakdown,
+    });
+  }
+
+  sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const requestedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+  let chosen = null;
+
+  if (requestedSessionId) {
+    const chosenIdx = sessions.findIndex(
+      (s) =>
+        s.id === requestedSessionId ||
+        s.acpSessionId === requestedSessionId ||
+        s.hash === requestedSessionId,
+    );
+    if (chosenIdx >= 0) {
+      if (Array.isArray(liveTurns) && liveTurns.length > 0) {
+        sessions[chosenIdx] = reconcileSessionWithLiveTurns(sessions[chosenIdx], liveTurns);
+      }
+      chosen = sessions[chosenIdx];
+    } else {
+      chosen = buildEphemeralSessionFromLiveTurns(
+        requestedSessionId,
+        liveTurns,
+        lsPoints,
+        envData,
+        nowMs,
+      );
+    }
+  } else {
+    let chosenIdx = sessions.findIndex((s) => s.stepCount > 0 || s.traceCalls.length > 0);
+    if (chosenIdx < 0 && sessions.length > 0) {
+      chosenIdx = 0;
+    }
+    if (chosenIdx >= 0) {
+      if (Array.isArray(liveTurns) && liveTurns.length > 0) {
+        sessions[chosenIdx] = reconcileSessionWithLiveTurns(sessions[chosenIdx], liveTurns);
+      }
+      chosen = sessions[chosenIdx];
+    }
+  }
+
+  const startMs = resolveRangeStartMs(validRange, nowMs);
+  const dailyMap = new Map();
+  const modelMap = new Map();
+  const workspaceMap = new Map();
+  const rangeToolMap = new Map();
+  const sessionRankingRaw = [];
+
+  let rangePromptTokens = 0;
+  let rangeCompletionTokens = 0;
+  let rangeTotalTokens = 0;
+  let rangeCachedTokens = 0;
+  let rangeReportedCachePromptTokens = 0;
+  let rangeCacheReported = false;
+  let rangeReasoningTokens = 0;
+  let rangeSteps = 0;
+  let rangeSpeedTokens = 0;
+  let rangeSpeedMs = 0;
+  let rangeTtfbSum = 0;
+  let rangeTtfbCount = 0;
+  let rangeToolCalls = 0;
+  let rangePoints = 0;
+  let slowestStepMs = 0;
+  const rangeSessionIds = new Set();
+
+  for (const sess of sessions) {
+    let sessInRange = false;
+    let sessInRangeSteps = 0;
+    let sessInRangePromptTokens = 0;
+    let sessInRangeCompletionTokens = 0;
+    let sessInRangeTokens = 0;
+    let sessInRangeCachedTokens = 0;
+    let sessInRangeReportedCachePromptTokens = 0;
+    let sessInRangeCacheReported = false;
+    let sessInRangeUpdatedAt = 0;
+    const sessModelTokensInRange = new Map();
+    for (const st of sess.steps) {
+      if (startMs > 0 && st.timestamp < startMs) continue;
+      sessInRange = true;
+      sessInRangeSteps += 1;
+      sessInRangePromptTokens += st.promptTokens;
+      sessInRangeCompletionTokens += st.completionTokens;
+      sessInRangeTokens += st.totalTokens;
+      sessInRangeCachedTokens += st.cachedTokens;
+      if (st.cacheReported) {
+        sessInRangeCacheReported = true;
+        sessInRangeReportedCachePromptTokens += st.promptTokens;
+      }
+      if (st.timestamp > sessInRangeUpdatedAt) {
+        sessInRangeUpdatedAt = st.timestamp;
+      }
+      rangeSessionIds.add(sess.id);
+      rangeSteps += 1;
+      rangePromptTokens += st.promptTokens;
+      rangeCompletionTokens += st.completionTokens;
+      rangeTotalTokens += st.totalTokens;
+      rangeCachedTokens += st.cachedTokens;
+      if (st.cacheReported) {
+        rangeCacheReported = true;
+        rangeReportedCachePromptTokens += st.promptTokens;
+      }
+      rangeReasoningTokens += st.reasoningTokens;
+      rangeToolCalls += st.tools.length;
+      if (st.durationMs > slowestStepMs) slowestStepMs = st.durationMs;
+      if (typeof st.ttfbMs === 'number' && st.ttfbMs >= 0) {
+        rangeTtfbSum += st.ttfbMs;
+        rangeTtfbCount += 1;
+      }
+      const genMs =
+        typeof st.ttfbMs === 'number' && st.ttfbMs > 0 && st.durationMs > st.ttfbMs
+          ? st.durationMs - st.ttfbMs
+          : st.durationMs;
+      if (genMs > 0 && st.completionTokens > 0) {
+        rangeSpeedTokens += st.completionTokens;
+        rangeSpeedMs += genMs;
+      }
+
+      const dk = dayKey(st.timestamp || sess.updatedAt);
+      const dayRow = dailyMap.get(dk) || {
+        date: dk,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        cachedTokens: 0,
+        steps: 0,
+      };
+      dayRow.promptTokens += st.promptTokens;
+      dayRow.completionTokens += st.completionTokens;
+      dayRow.totalTokens += st.totalTokens;
+      dayRow.cachedTokens += st.cachedTokens;
+      dayRow.steps += 1;
+      dailyMap.set(dk, dayRow);
+
+      const mKey = st.model || 'unknown';
+      sessModelTokensInRange.set(mKey, (sessModelTokensInRange.get(mKey) || 0) + st.totalTokens);
+      const mRow = modelMap.get(mKey) || {
+        model: mKey,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        cachedTokens: 0,
+        reportedCachePromptTokens: 0,
+        cacheReported: false,
+        reasoningTokens: 0,
+        steps: 0,
+        speedTokens: 0,
+        speedMs: 0,
+        points: 0,
+      };
+      mRow.promptTokens += st.promptTokens;
+      mRow.completionTokens += st.completionTokens;
+      mRow.totalTokens += st.totalTokens;
+      mRow.cachedTokens += st.cachedTokens;
+      if (st.cacheReported) {
+        mRow.cacheReported = true;
+        mRow.reportedCachePromptTokens += st.promptTokens;
+      }
+      mRow.reasoningTokens += st.reasoningTokens;
+      mRow.steps += 1;
+      if (genMs > 0 && st.completionTokens > 0) {
+        mRow.speedTokens += st.completionTokens;
+        mRow.speedMs += genMs;
+      }
+      modelMap.set(mKey, mRow);
+
+      const wKey = sess.cwd || sess.workspaceName || 'Unknown Workspace';
+      const wRow = workspaceMap.get(wKey) || {
+        workspace: sess.workspaceName,
+        cwd: sess.cwd,
+        sessionIds: new Set(),
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        cachedTokens: 0,
+        reportedCachePromptTokens: 0,
+        cacheReported: false,
+        steps: 0,
+        speedTokens: 0,
+        speedMs: 0,
+        points: 0,
+      };
+      wRow.sessionIds.add(sess.id);
+      wRow.promptTokens += st.promptTokens;
+      wRow.completionTokens += st.completionTokens;
+      wRow.totalTokens += st.totalTokens;
+      wRow.cachedTokens += st.cachedTokens;
+      if (st.cacheReported) {
+        wRow.cacheReported = true;
+        wRow.reportedCachePromptTokens += st.promptTokens;
+      }
+      wRow.steps += 1;
+      if (genMs > 0 && st.completionTokens > 0) {
+        wRow.speedTokens += st.completionTokens;
+        wRow.speedMs += genMs;
+      }
+      workspaceMap.set(wKey, wRow);
+    }
+
+    if (sessInRange) {
+      const sPts = Number(sess.points || 0);
+      rangePoints += sPts;
+      if (sPts > 0) {
+        const wKey = sess.cwd || sess.workspaceName || 'Unknown Workspace';
+        const wRow = workspaceMap.get(wKey);
+        if (wRow) wRow.points += sPts;
+        if (sessInRangeTokens > 0) {
+          for (const [mKey, mTok] of sessModelTokensInRange.entries()) {
+            const mRow = modelMap.get(mKey);
+            if (mRow) mRow.points += (sPts * mTok) / sessInRangeTokens;
+          }
+        }
+      }
+      for (const tc of sess.toolCalls || []) {
+        if (startMs > 0 && tc.timestampMs && tc.timestampMs < startMs) continue;
+        const name = tc.toolName || 'unknown';
+        const row = rangeToolMap.get(name) || {
+          toolName: name,
+          serverName: tc.serverName || null,
+          isMcp: Boolean(tc.isMcp || name.startsWith('mcp__')),
+          count: 0,
+          errorCount: 0,
+          totalDurationMs: 0,
+        };
+        row.count += 1;
+        if (!tc.success || tc.error) row.errorCount += 1;
+        row.totalDurationMs += Number(tc.durationMs || 0);
+        rangeToolMap.set(name, row);
+      }
+
+      const inRangePoints =
+        validRange === 'all' || sess.totalTokens <= 0 || sessInRangeTokens >= sess.totalTokens
+          ? sPts
+          : Number(((sPts * sessInRangeTokens) / sess.totalTokens).toFixed(1));
+      sessionRankingRaw.push({
+        id: sess.id,
+        hash: sess.hash,
+        title: sess.title,
+        workspaceName: sess.workspaceName,
+        totalTokens: sessInRangeTokens,
+        promptTokens: sessInRangePromptTokens,
+        completionTokens: sessInRangeCompletionTokens,
+        cachedTokens: sessInRangeCachedTokens,
+        cacheReported: sessInRangeCacheReported,
+        cacheHitPct: calcCacheHitPct(
+          sessInRangeCachedTokens,
+          sessInRangeReportedCachePromptTokens,
+          sessInRangeCacheReported,
+        ),
+        steps: sessInRangeSteps,
+        points: inRangePoints,
+        updatedAt: sessInRangeUpdatedAt || sess.updatedAt,
+      });
+    }
+  }
+
+  const dailySeries = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+  const sessionRanking = sessionRankingRaw
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.updatedAt - a.updatedAt)
+    .slice(0, 20);
+
+  const modelRanking = Array.from(modelMap.values())
+    .map((m) => ({
+      model: m.model,
+      promptTokens: m.promptTokens,
+      completionTokens: m.completionTokens,
+      totalTokens: m.totalTokens,
+      cachedTokens: m.cachedTokens,
+      cacheReported: m.cacheReported,
+      cacheHitPct: calcCacheHitPct(m.cachedTokens, m.reportedCachePromptTokens, m.cacheReported),
+      reasoningTokens: m.reasoningTokens,
+      steps: m.steps,
+      points: Math.round(m.points * 10) / 10,
+      avgTokPerSec:
+        m.speedMs > 0 && m.speedTokens > 0
+          ? Number((m.speedTokens / (m.speedMs / 1000)).toFixed(1))
+          : 0,
+    }))
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const workspaceRanking = Array.from(workspaceMap.values())
+    .map((w) => ({
+      workspace: w.workspace,
+      cwd: w.cwd,
+      sessions: w.sessionIds.size,
+      promptTokens: w.promptTokens,
+      completionTokens: w.completionTokens,
+      totalTokens: w.totalTokens,
+      cachedTokens: w.cachedTokens,
+      cacheReported: w.cacheReported,
+      cacheHitPct: calcCacheHitPct(w.cachedTokens, w.reportedCachePromptTokens, w.cacheReported),
+      steps: w.steps,
+      points: w.points,
+      avgTokPerSec:
+        w.speedMs > 0 && w.speedTokens > 0
+          ? Number((w.speedTokens / (w.speedMs / 1000)).toFixed(1))
+          : 0,
+    }))
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const toolRanking = Array.from(rangeToolMap.values())
+    .map((t) => ({
+      toolName: t.toolName,
+      serverName: t.serverName,
+      isMcp: t.isMcp,
+      count: t.count,
+      errorCount: t.errorCount,
+      avgDurationMs: t.count > 0 ? Math.round(t.totalDurationMs / t.count) : 0,
+    }))
+    .sort((a, b) => b.count - a.count || b.avgDurationMs - a.avgDurationMs)
+    .slice(0, 20);
+
+  const lastStep = chosen && chosen.steps.length ? chosen.steps[chosen.steps.length - 1] : null;
+  const contextBreakdown = chosen
+    ? buildContextBreakdown(
+        lastStep,
+        chosen.latestMainTraceCall,
+        chosen.fingerprint,
+        chosen.traceMeta,
+        chosen.tokenLimit,
+      )
+    : buildContextBreakdown(null);
+
+  const rangeAvgTokPerSec =
+    rangeSpeedMs > 0 && rangeSpeedTokens > 0
+      ? Number((rangeSpeedTokens / (rangeSpeedMs / 1000)).toFixed(1))
+      : 0;
+  const cacheHitPct = calcCacheHitPct(
+    rangeCachedTokens,
+    rangeReportedCachePromptTokens,
+    rangeCacheReported,
+  );
+  const rangeAvgTtfbMs = rangeTtfbCount > 0 ? Math.round(rangeTtfbSum / rangeTtfbCount) : null;
+
+  const sessionTraceCalls = chosen?.traceCalls?.length || chosen?.stepCount || 0;
+  const sessionErrorCalls = chosen?.traceErrors?.length || 0;
+  const sessionBackgroundCalls = chosen?.traceCalls?.length
+    ? chosen.traceCalls.filter((c) => !c.isError && c.callKind !== 'main').length
+    : 0;
+
+  const diagnostics = {
+    sources: [
+      {
+        key: 'chatDb',
+        label: '桌面聊天主库 (SQLite)',
+        exists: chatDb.exists,
+        detail: chatDb.exists
+          ? chatDb.error
+            ? `只读异常: ${chatDb.error}`
+            : `${chatDb.sessions.length} 会话`
+          : hasSqliteSupport()
+            ? '未发现数据库'
+            : 'Node 无 sqlite 模块',
+      },
+      {
+        key: 'trace',
+        label: 'Agent Trace + 归档',
+        exists: traceCatalog.liveCount > 0 || traceCatalog.archivedCount > 0,
+        detail: `实时 ${traceCatalog.liveCount} · 归档 ${traceCatalog.archivedCount}`,
+      },
+      {
+        key: 'permanent',
+        label: '永久会话日志 (session.jsonl)',
+        exists: permIndex.list.length > 0,
+        detail: `${permIndex.list.length} 个会话文件`,
+      },
+      {
+        key: 'points',
+        label: '算力点数 (LevelDB)',
+        exists: lsPoints.exists,
+        detail: (() => {
+          const base =
+            lsPoints.availablePoints !== null
+              ? `余额 ${lsPoints.availablePoints} 点`
+              : lsPoints.exists
+                ? '未发现点数事件'
+                : '未配置桌面目录';
+          const exactCount = Object.keys(lsPoints.exactBySession || {}).length;
+          return exactCount > 0 ? `${base} · 已校准 ${exactCount} 会话` : base;
+        })(),
+      },
+      {
+        key: 'boxLog',
+        label: '运行日志 (box-agent.log)',
+        exists: logData.exists,
+        detail: logData.exists
+          ? `指纹 ${logData.fingerprintsBySession.size} · 路由 ${logData.routingDecisions.length}`
+          : '未发现日志',
+      },
+      {
+        key: 'env',
+        label: '路由池 & 记忆引擎 V2',
+        exists: envData.bindingExists || envData.memoryV2.exists,
+        detail: `路由池 ${envData.routingPool.length} 模型 · 记忆经验 ${envData.memoryV2.experienceJobsTotal}`,
+      },
+    ],
+  };
+
+  return {
+    generatedAt: nowMs,
+    boxAgentHome: roots.boxAgentHome,
+    range: validRange,
+    requestedSessionId,
+    sessionFound: Boolean(chosen),
+    overview: {
+      activeModel: chosen?.activeModel || envData.defaultModel || 'N/A',
+      modelLabel: chosen?.modelLabel || '',
+      lastTokPerSec: chosen?.lastTokPerSec || 0,
+      sessionAvgTokPerSec: chosen?.avgTokPerSec || 0,
+      rangeAvgTokPerSec,
+      lastTtfbMs: chosen?.lastTtfbMs ?? null,
+      avgTtfbMs: chosen?.avgTtfbMs ?? rangeAvgTtfbMs,
+      lastDurationMs: chosen?.lastDurationMs || 0,
+      slowestStepMs,
+      contextTokens: contextBreakdown.total || chosen?.contextTokens || 0,
+      tokenLimit: contextBreakdown.limit || chosen?.tokenLimit || 0,
+      contextPct: contextBreakdown.pct ?? chosen?.contextPct ?? 0,
+      compactLimitTokens: contextBreakdown.compactLimitTokens || 0,
+      compactLimitPct: contextBreakdown.compactLimitPct,
+      remainingToCompactTokens: contextBreakdown.remainingToCompactTokens,
+      sessionTokens: chosen?.totalTokens || 0,
+      sessionPromptTokens: chosen?.promptTokens || 0,
+      sessionCompletionTokens: chosen?.completionTokens || 0,
+      sessionCachedTokens: chosen?.cachedTokens || 0,
+      sessionCacheReported: chosen?.cacheReported || false,
+      sessionCacheHitPct: chosen?.cacheHitPct ?? null,
+      sessionReasoningTokens: chosen?.reasoningTokens || 0,
+      sessionTurns: chosen?.turnCount || 0,
+      sessionSteps: chosen?.stepCount || 0,
+      sessionTraceCalls,
+      sessionErrorCalls,
+      sessionBackgroundCalls,
+      sessionToolCalls: chosen?.toolCallCount || 0,
+      sessionPoints: chosen?.points || 0,
+      sessionPointsExact: Boolean(chosen?.pointsExact),
+      availablePoints: lsPoints.availablePoints,
+      enterpriseTopupPoints: lsPoints.enterpriseTopupPoints ?? null,
+      totalTrackedPoints: lsPoints.totalTrackedPoints || 0,
+      rangePoints,
+      traceSource: chosen?.traceSource || 'none',
+      rangePromptTokens,
+      rangeCompletionTokens,
+      rangeTotalTokens,
+      rangeCachedTokens,
+      rangeCacheReported,
+      rangeReasoningTokens,
+      cacheHitPct,
+      rangeSteps,
+      rangeToolCalls,
+      rangeSessions: rangeSessionIds.size,
+      totalSessionsDiscovered: sessions.length,
+    },
+    contextBreakdown,
+    dailySeries,
+    modelRanking,
+    workspaceRanking,
+    toolRanking,
+    sessionRanking,
+    environment: {
+      defaultModel: envData.defaultModel,
+      routingPool: envData.routingPool,
+      memoryV2: envData.memoryV2,
+      routingDecisions: logData.routingDecisions,
+      followUpCount: logData.followUpCount,
+      injectedCount: logData.injectedCount,
+    },
+    diagnostics,
+    sessions: sessions.slice(0, 60).map((s) => ({
+      id: s.id,
+      acpSessionId: s.acpSessionId,
+      hash: s.hash,
+      title: s.title,
+      cwd: s.cwd,
+      workspaceName: s.workspaceName,
+      chatType: s.chatType,
+      traceSource: s.traceSource,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      turnCount: s.turnCount,
+      stepCount: s.stepCount,
+      toolCallCount: s.toolCallCount,
+      subAgentCalls: s.subAgentCalls,
+      activeModel: s.activeModel,
+      modelLabel: s.modelLabel,
+      tokenLimit: s.tokenLimit,
+      contextTokens: s.contextTokens,
+      contextPct: s.contextPct,
+      lastTokPerSec: s.lastTokPerSec,
+      avgTokPerSec: s.avgTokPerSec,
+      lastTtfbMs: s.lastTtfbMs,
+      avgTtfbMs: s.avgTtfbMs,
+      cacheReported: s.cacheReported,
+      cacheHitPct: s.cacheHitPct,
+      totalTokens: s.totalTokens,
+      points: s.points,
+    })),
+    selectedSession: chosen
+      ? {
+          id: chosen.id,
+          acpSessionId: chosen.acpSessionId,
+          hash: chosen.hash,
+          title: chosen.title,
+          cwd: chosen.cwd,
+          workspaceName: chosen.workspaceName,
+          chatType: chosen.chatType,
+          modelLabel: chosen.modelLabel,
+          routingMode: chosen.routingMode,
+          executionProfile: chosen.executionProfile,
+          traceSource: chosen.traceSource,
+          points: chosen.points,
+          createdAt: chosen.createdAt,
+          updatedAt: chosen.updatedAt,
+          activeModel: chosen.activeModel,
+          tokenLimit: chosen.tokenLimit,
+          compactLimitTokens: chosen.compactLimitTokens,
+          contextTokens: chosen.contextTokens,
+          contextPct: chosen.contextPct,
+          avgTokPerSec: chosen.avgTokPerSec,
+          lastTtfbMs: chosen.lastTtfbMs,
+          avgTtfbMs: chosen.avgTtfbMs,
+          turnCount: chosen.turnCount,
+          stepCount: chosen.stepCount,
+          traceCallCount: chosen.traceCalls.length,
+          errorCallCount: chosen.traceErrors.length,
+          toolCallCount: chosen.toolCallCount,
+          subAgentCalls: chosen.subAgentCalls,
+          cacheReported: chosen.cacheReported,
+          cacheHitPct: chosen.cacheHitPct,
+          promptTokens: chosen.promptTokens,
+          completionTokens: chosen.completionTokens,
+          cachedTokens: chosen.cachedTokens,
+          reasoningTokens: chosen.reasoningTokens,
+          totalTokens: chosen.totalTokens,
+          topTools: chosen.topTools,
+          topMcp: chosen.topMcp,
+          usedSkills: chosen.usedSkills,
+          completionChecks: chosen.completionChecks,
+          routingEvents: chosen.routingEvents,
+          latestRequestBudget: chosen.latestRequestBudget,
+          modelBreakdown: chosen.modelBreakdown,
+          turns: (chosen.turnsList || []).slice(-120).reverse(),
+          steps: chosen.steps.slice(-250).reverse().map(toPublicStep),
+          traceCalls: (chosen.traceCalls || []).slice(-250).reverse(),
+          toolCalls: (chosen.toolCalls || []).slice(-200).reverse(),
+        }
+      : null,
+  };
+}

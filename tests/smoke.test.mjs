@@ -9,7 +9,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { buildDashboardSnapshot, resolveBoxAgentHome } from '../src/collector.mjs';
-import { MCP_APP_MIME_TYPE, PANEL_RESOURCE_URI } from '../src/mcp-server.mjs';
+import { readLocalStoragePoints } from '../src/sources.mjs';
+import { handleJsonRpcMessage, MCP_APP_MIME_TYPE, PANEL_RESOURCE_URI } from '../src/mcp-server.mjs';
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite');
@@ -483,6 +484,90 @@ test('collector fuses all 6 local sources, resolves desktop->acp ID, tracks TTFT
   } finally {
     fs.rmSync(fix.tmp, { recursive: true, force: true });
   }
+});
+
+test('host zero, missing points and small confirmed amounts stay distinct without a balance', (t) => {
+  const fix = makeSixSourceFixture();
+  t.after(() => fs.rmSync(fix.tmp, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(fix.raccoonRoot, 'Local Storage', 'leveldb', '000010.log'), 'unrelated');
+  const options = { boxAgentHome: fix.boxHome, raccoonRoot: fix.raccoonRoot, dataDir: fix.dataDir };
+  const call = (name, sessionPoints) => handleJsonRpcMessage({
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name, arguments: { sessionId: fix.desktopId, sessionPoints } },
+  }, options).result.structuredContent;
+  const missing = call('usage_monitor_refresh');
+  assert.equal(missing.overview.sessionPointsExact, false);
+  assert.equal(missing.selectedSession.turns[0].pointsEst, null);
+  assert.equal(missing.overview.availablePoints, null);
+  assert.equal(missing.diagnostics.sources.find(s => s.key === 'points').exists, false);
+
+  const zero = call('usage_monitor_refresh', 0);
+  assert.equal(zero.overview.sessionPointsExact, true);
+  assert.equal(zero.overview.sessionPoints, 0);
+  assert.equal(zero.selectedSession.turns[0].pointsEst, 0);
+  assert.equal(zero.selectedSession.turns[0].pointsAllocated, true);
+  assert.equal(zero.overview.availablePoints, null);
+  const cached = call('usage_monitor_refresh');
+  assert.equal(cached.selectedSession.turns[0].pointsEst, 0);
+  assert.equal(cached.overview.sessionPointsCached, true);
+  assert.equal(zero.overview.sessionPointsCached, false);
+  assert.equal(call('usage_monitor_refresh', 0.01).selectedSession.turns[0].pointsEst, 0.01);
+  const pill = call('get_usage_pill', 0).segments;
+  const model = 'sn-deepseek-v4-1-flash-1214';
+  assert.equal(pill[0].preview.metrics.find(m => m.label === '当前模型').value, model);
+  assert.equal(pill[1].preview.subtitle, model);
+  assert.equal(pill[0].preview.metrics.find(m => m.label === '本会话 / 余额').value, '0 点 / 余额未知');
+});
+
+test('a rotated or unreadable log does not replace a host reading with an old balance', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rum-balance-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const ledger = path.join(tmp, 'points-ledger.json');
+  const first = path.join(tmp, '000001.log');
+  fs.writeFileSync(first, '"available_points":123');
+  assert.equal(readLocalStoragePoints(tmp, ledger).availablePoints, 123);
+  fs.renameSync(first, path.join(tmp, '000002.ldb'));
+  fs.writeFileSync(path.join(tmp, '000003.log'), 'no account updates');
+  assert.equal(readLocalStoragePoints(tmp, ledger).availablePoints, null);
+  const zero = readLocalStoragePoints(ledger, ledger, { sessionId: 'test', points: 0 });
+  assert.equal(zero.exactBySession.test, 0);
+  assert.equal(zero.availablePoints, null);
+  fs.appendFileSync(path.join(tmp, '000003.log'), '"available_points":0');
+  assert.equal(readLocalStoragePoints(tmp, ledger).availablePoints, 0);
+});
+
+test('the host can report points before a local chat is available, and only for its own session', (t) => {
+  const boxAgentHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rum-live-'));
+  t.after(() => fs.rmSync(boxAgentHome, { recursive: true, force: true }));
+  const options = { boxAgentHome, raccoonRoot: boxAgentHome, dataDir: boxAgentHome };
+  const pending = buildDashboardSnapshot({ ...options, sessionId: 'pending', sessionPoints: 0 });
+  assert.equal(pending.overview.sessionPointsExact, true);
+  assert.equal(pending.overview.sessionPoints, 0);
+  assert.equal(buildDashboardSnapshot({ ...options, sessionId: 'other' }).overview.sessionPointsExact, false);
+  const liveTurns = [1, 2, 3].map(turn => ({ turn, promptTokens: 60, completionTokens: 10 }));
+  const live = buildDashboardSnapshot({ ...options, sessionId: 'pending', sessionPoints: 1.01, liveTurns });
+  assert.equal(live.selectedSession.turns.reduce((sum, t) => sum + Math.round(t.pointsEst * 100), 0), 101);
+});
+
+test('a custom model is context, never evidence of a zero charge', (t) => {
+  const fix = makeSixSourceFixture();
+  t.after(() => fs.rmSync(fix.tmp, { recursive: true, force: true }));
+  const db = new DatabaseSync(path.join(fix.raccoonRoot, 'local-chat.sqlite3'));
+  db.prepare(`UPDATE sessions SET payload_json = json_set(payload_json,
+    '$.clientBinding.modelBinding.source', 'profile',
+    '$.clientBinding.modelBinding.profileId', 'custom-example',
+    '$.modelDisplaySnapshot.label', 'My preset')`).run();
+  db.close();
+  const options = { boxAgentHome: fix.boxHome, raccoonRoot: fix.raccoonRoot, sessionId: fix.desktopId };
+  const snap = buildDashboardSnapshot({ ...options, sessionPoints: 3 });
+  assert.equal(snap.overview.customModel, true);
+  assert.equal(snap.overview.modelLabel, 'My preset');
+  assert.equal(snap.overview.activeModel, 'sn-deepseek-v4-1-flash-1214');
+  assert.equal(snap.overview.sessionPoints, 3);
+  assert.equal(snap.overview.sessionPointsExact, true);
+  const estimated = buildDashboardSnapshot(options);
+  assert.equal(estimated.overview.sessionPoints, 12);
+  assert.equal(estimated.overview.sessionPointsExact, false);
 });
 
 test('collector emits null cacheHitPct when omitted in session.jsonl and reconciles via liveTurns without mutating cache', () => {

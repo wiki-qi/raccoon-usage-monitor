@@ -3,3 +3,4 @@ node_modules/
 *.log
 points-ledger.json
 trace-archive.json
+trace-archive-v2.json

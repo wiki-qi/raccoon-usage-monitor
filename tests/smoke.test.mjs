@@ -380,7 +380,7 @@ test('collector parses synthetic permanent session accurately without leaking se
     assert.equal(snap.selectedSession.turns[0].turn, 2);
     assert.equal(snap.selectedSession.turns[0].promptPreview, 'SECOND_TURN_COMPACTION_QUESTION');
     assert.equal(snap.selectedSession.turns[0].contextDelta, 4250 - 10400);
-    assert.equal(snap.selectedSession.turns[0].isCompaction, true);
+    assert.equal(snap.selectedSession.turns[0].isCompaction, false, 'a context drop alone is not compaction');
     assert.equal(snap.selectedSession.turns[1].turn, 1);
     assert.equal(snap.selectedSession.turns[1].promptPreview, 'FIRST_TURN_USER_QUESTION');
     assert.deepEqual(snap.selectedSession.turns[1].steps[0].tools, ['read_file']);
@@ -411,7 +411,14 @@ test('collector fuses all 6 local sources, resolves desktop->acp ID, tracks TTFT
     assert.equal(snap.selectedSession.acpSessionId, fix.acpId);
     assert.equal(snap.selectedSession.traceSource, 'live');
     assert.equal(snap.overview.modelLabel, 'DeepSeek-V4.1-Flash-1214');
-    assert.equal(snap.overview.lastTtfbMs, 500);
+    assert.equal(snap.overview.lastTtfbMs, 1000, 'use main response, not title');
+    assert.equal(snap.overview.lastTokPerSec, 150);
+    assert.equal(snap.overview.sessionTokens, 20300);
+    assert.equal(snap.overview.sessionBackgroundTokens, 105);
+    assert.equal(snap.overview.lastTurnMs, 5000);
+    assert.equal(snap.selectedSession.turns[0].timing.toolMs, 150);
+    assert.equal(snap.analytics.models[0].n, 1);
+    assert.equal(snap.analytics.models[0].p95, 1000);
     assert.equal(snap.overview.availablePoints, 4988);
     assert.equal(snap.overview.sessionPoints, 12);
     assert.ok(snap.overview.totalTrackedPoints >= 12);
@@ -562,7 +569,11 @@ test('collector sessionRanking aggregates per-range tokens and sorts descending'
       ].map((x) => JSON.stringify(x)).join('\n'),
     );
 
-    const todaySnap = buildDashboardSnapshot({ range: 'today', boxAgentHome: boxHome, nowMs: now });
+    const todaySnap = buildDashboardSnapshot({ range: 'today', boxAgentHome: boxHome, nowMs: now,
+      sessionId: oldSessionId, sessionPoints: 92.2 });
+    assert.equal(todaySnap.overview.rangePoints, 1.2);
+    assert.equal(todaySnap.overview.rangeConfirmed, 0);
+    assert.equal(todaySnap.workspaceRanking.find(w=>w.workspace==='ws-big').points,1.2);
     assert.ok(todaySnap.sessionRanking.length === 2);
     assert.equal(todaySnap.sessionRanking[0].id, '11111111-2222-4333-8444-555555555555');
     assert.equal(todaySnap.sessionRanking[0].totalTokens, 14_650);
@@ -645,11 +656,17 @@ test('mcp-server stdio protocol, MCP Apps resource, liveTurns badge, and clean s
     assert.deepEqual(toolNames, ['open_usage_monitor', 'get_usage_summary', 'usage_monitor_refresh', 'get_usage_pill']);
     const openTool = toolsRes.result.tools.find((t) => t.name === 'open_usage_monitor');
     assert.equal(openTool._meta.ui.resourceUri, PANEL_RESOURCE_URI);
+    assert.equal(openTool.inputSchema.properties.sessionPoints, undefined);
+    const forged = await rpc('tools/call', { name:'open_usage_monitor',
+      arguments:{ sessionId:'11111111-2222-4333-8444-555555555555', sessionPoints:800 } });
+    assert.equal(forged.result.structuredContent.overview.sessionPointsExact, false);
+    assert.equal(forged.result.structuredContent.selectedSession, undefined);
+    assert.equal(forged.result.structuredContent.requestPanelData, true);
     assert.equal(openTool._meta.ui.preferredDisplayMode, 'panel');
 
     const pluginManifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
     const raccoonExt = pluginManifest.extensions?.['com.raccoon'];
-    assert.equal(pluginManifest.version, '1.6.3');
+    assert.equal(pluginManifest.version, '1.7.0');
     assert.equal(raccoonExt?.slots, undefined);
     const header = raccoonExt?.conversationHeader;
     assert.ok(header && typeof header === 'object');
@@ -738,4 +755,123 @@ test('mcp-server stdio protocol, MCP Apps resource, liveTurns badge, and clean s
     child.kill();
     fs.rmSync(boxHome, { recursive: true, force: true });
   }
+});
+
+test('counts each tool once, joins child usage without adding it to the parent, tracks explicit compaction', t => {
+  const home = makeTempBoxHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, 'sessions/deadbeef01/session.jsonl');
+  const rows = fs.readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse)
+    .filter(e => e.type !== 'tool/call');
+  const a = rows.find(e => e.type === 'assistant/message');
+  a.data.message.tool_calls = [{ id: 'child-call', function: { name: 'sub_agent' } }];
+  a.data.message.usage.prompt_tokens_details.cached_tokens = 9500;
+  const b = rows.filter(e => e.type === 'assistant/message')[1];
+  b.data.message.usage.prompt_tokens_details.cached_tokens = 500;
+  const base = { turn: 1, step: 1 };
+  rows.splice(rows.indexOf(a) + 1, 0,
+    { type:'tool/call', time:a.time + 1, data:{ ...base, name:'sub_agent', callId:'child-call' } },
+    { type:'tool/result', time:a.time + 201, data:{
+      ...base, message:{ name:'sub_agent', tool_call_id:'child-call' },
+      result:{ success:true, rawOutput:{ child_session_id:'child-1', usage:{ total_tokens:42 }, model_calls:2, tool_calls:1 } },
+    } },
+    { type:'compaction/summary', time:a.time + 202, data:{ turn:2, step:1, estimatedBefore:10400, estimatedAfter:3900, mode:'summary' } },
+    { type:'compaction/end', time:a.time + 203, data:{ turn:2, step:1 } },
+  );
+  fs.writeFileSync(file, rows.map(x => JSON.stringify(x)).join('\n'));
+  const snap = buildDashboardSnapshot({ range:'all', boxAgentHome:home, search:'second_turn' });
+  const s = snap.selectedSession;
+  assert.equal(s.toolCallCount, 1);
+  assert.equal(s.toolCalls[0].durationMs, 200);
+  assert.equal(s.insights.childTokens, 42);
+  assert.equal(s.insights.children[0].id, 'child-1');
+  assert.equal(snap.overview.rangeTotalTokens, 14650);
+  assert.equal(snap.overview.rangeToolCalls, 1);
+  assert.equal(s.turns[0].isCompaction, true);
+  assert.equal(s.turns[0].steps[0].cacheDrop.points, 82.5);
+  assert.ok(s.turns[0].steps[0].cacheDrop.signals.includes('记录到压缩'));
+  assert.equal(snap.matches[0].id, s.id);
+  assert.equal(snap.analytics.calendar.length, 84);
+});
+
+test('parallel actions use interval union and keep model/tool overlap visible', async () => {
+  const { timingForTurn } = await import('../src/insights.mjs');
+  const result = timingForTurn(
+    [{ timestamp:3000, durationMs:2000 }],
+    [{ timestampMs:2500, durationMs:1500 }, { timestampMs:3000, durationMs:2000 }],
+    { durationMs:5000 }, 6000, 7000,
+  );
+  assert.deepEqual(result, { source:'Trace', durationMs:5000, modelMs:2000, toolMs:2500,
+    overlapMs:500, otherMs:1000, parallelMs:1000 });
+});
+
+test('payload lacking call ID matches only a unique in-flight request and excludes non-stream timing', async t => {
+  const { parseTraceFile } = await import('../src/sources.mjs');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rum-payload-'));
+  t.after(() => fs.rmSync(home, {recursive:true, force:true}));
+  const request = { model:'m', streaming:true };
+  const response = { model:'m', timing:{ ttfb_ms:30, duration_ms:45 } };
+  const payload = { model:'m', body_bytes:876, budget_bytes:2000 };
+  const events = [
+    ['llm.request','a',request], ['llm.request_payload',null,payload], ['llm.response','a',response],
+    ['llm.request','b',request], ['llm.request','c',request], ['llm.request_payload',null,payload],
+    ['llm.response','b',response], ['llm.response','c',response],
+    ['llm.request','title',{ ...request, streaming:false, call_kind:'title_generate' }],
+    ['llm.response','title',response],
+  ];
+  const file = path.join(home, 'test.jsonl');
+  fs.writeFileSync(file, events.map(([event,llm_call_id,data],i) => JSON.stringify({
+    timestamp:new Date(Date.now()-100+i).toISOString(), turn_id:'t', event, llm_call_id, data,
+  })).join('\n'));
+  const { calls } = parseTraceFile(file);
+  assert.deepEqual(calls.map(c=>c.bodyBytes),[876,0,0,0]);
+  assert.equal(calls[0].budgetBytes, 2000);
+  assert.equal(calls[3].ttfbMs, null);
+});
+
+test('client activity deduplicates skill snapshots and artifact revisions, search returns metadata only', t => {
+  const f = makeSixSourceFixture();
+  t.after(() => fs.rmSync(f.tmp, {recursive:true,force:true}));
+  const db = new DatabaseSync(path.join(f.raccoonRoot, 'local-chat.sqlite3'));
+  const m = JSON.parse(db.prepare("select payload_json from messages where role='assistant'").get().payload_json);
+  const skill = { type:'local_agent_progress', content:{ usage:{ skillInvocations:[
+    { invocationId:'x', skillName:'demo', activationSource:'get_skill', status:'succeeded' },
+  ] } } };
+  const file = { type:'file', content:{ filename:'report.xlsx', artifactId:'a', artifactRevisionId:'v1', path:'SECRET_PATH' } };
+  m.content.stages.push(skill,skill,file,file,{ type:'file',content:{...file.content,artifactRevisionId:'v2'} });
+  db.prepare("update messages set payload_json=? where role='assistant'").run(JSON.stringify(m));
+  db.close();
+  const snap = buildDashboardSnapshot({ boxAgentHome:f.boxHome,raccoonRoot:f.raccoonRoot,search:'REPORT.XLSX',range:'all' });
+  assert.equal(snap.matches[0].id, f.desktopId);
+  assert.equal(snap.analytics.skills[0].count,1);
+  assert.equal(snap.analytics.artifacts,1);
+  assert.equal(snap.analytics.revisions,2);
+  assert.equal(JSON.stringify(snap).includes('SECRET_PATH'),false);
+});
+
+test('prefers current desktop log, retains only matching legacy archive entries and leaves originals untouched', async t => {
+  const { resolveTelemetryRoots } = await import('../src/sources.mjs');
+  const f = makeSixSourceFixture();
+  t.after(() => fs.rmSync(f.tmp,{recursive:true,force:true}));
+  const opts={boxAgentHome:f.boxHome,raccoonRoot:f.raccoonRoot,dataDir:f.dataDir};
+  fs.mkdirSync(path.join(f.raccoonRoot,'logs'));
+  const log=path.join(f.raccoonRoot,'logs/box-agent-stderr.log');
+  fs.writeFileSync(log,'2020-01-01T00:00:00Z llm/cache_fingerprint payload_redacted=true');
+  assert.equal(resolveTelemetryRoots(opts).boxAgentLogPath,log);
+  buildDashboardSnapshot(opts);
+  const file=resolveTelemetryRoots(opts).traceArchivePath;
+  const legacy=path.join(f.dataDir,'trace-archive.json');
+  const archive=JSON.parse(fs.readFileSync(file));
+  archive.sessions.other={meta:{sessionId:'other'}};
+  const content=JSON.stringify(archive);
+  fs.writeFileSync(legacy,content);
+  fs.unlinkSync(f.tracePath);
+  const fresh=path.join(f.tmp,'second');
+  fs.mkdirSync(fresh);
+  fs.copyFileSync(legacy,path.join(fresh,'trace-archive.json'));
+  const s=buildDashboardSnapshot({...opts,dataDir:fresh});
+  assert.equal(s.selectedSession.traceSource,'archive');
+  assert.equal(s.diagnostics.sources.find(r=>r.key==='boxLog').stale,true);
+  assert.match(s.diagnostics.sources.find(r=>r.key==='trace').detail,/归档 1$/);
+  assert.equal(fs.readFileSync(path.join(fresh,'trace-archive.json'),'utf8'),content);
 });

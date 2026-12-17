@@ -11,3 +11,5 @@ Use this plugin's MCP tools to answer questions about local Box-Agent token cons
 - When the user asks a **quick factual question** (e.g. "今天用了多少 token？", "当前会话上下文占了多少？", "最近平均生成速度多少？", "消耗了多少点算力？") without asking for a visual panel, call `get_usage_summary` and answer concisely using the returned metrics.
 
 Do not invent token numbers or compute points values; report only values returned by the tools.
+
+Keep main workflow tokens, observed background tokens and child-task totals separate. Distinguish the latest model request from the full turn. Report the cache coverage when available. Only describe session points as confirmed when sessionPointsExact is true. Per-model, per-day and per-turn shares are estimates. Missing telemetry is unknown.

@@ -56,12 +56,14 @@ function formatSummaryMarkdown(snapshot) {
     o.availablePoints !== null && o.availablePoints !== undefined
       ? ` · 当前算力余额 ${o.availablePoints} 点`
       : '';
-  const sessPointsText = o.sessionPoints > 0 ? `, 消耗 ${o.sessionPoints} 点算力` : '';
-  const rangePointsText = o.rangePoints > 0 ? ` · 区间已追踪消耗 ${o.rangePoints} 点` : '';
+  const sessPointsText = o.sessionPointsExact || o.sessionPoints > 0
+    ? `, ${o.sessionPointsExact ? '已确认' : '估算'} ${o.sessionPoints} 点算力` : '';
+  const rangePointsText = o.rangePoints > 0 ? ` · 区间已追踪 ${o.rangePoints} 点（已确认 ${o.rangeConfirmed} 点）` : '';
   const lines = [
     `## 小浣熊用量监控报告 (${snapshot.range})`,
     `- **当前/最新模型**: \`${o.activeModel}\`${o.modelLabel ? ` (${o.modelLabel})` : ''}`,
-    `- **生成速率 / TTFT / 总耗时**: ${o.lastTokPerSec} tok/s (TTFT ${ttfbText}, 耗时 ${(o.lastDurationMs / 1000).toFixed(2)}s) · 会话均速 ${o.sessionAvgTokPerSec} tok/s`,
+    `- **末步生成速率 / TTFT / 耗时**: ${o.lastTokPerSec} tok/s (TTFT ${ttfbText}, 耗时 ${(o.lastDurationMs / 1000).toFixed(2)}s) · 会话均速 ${o.sessionAvgTokPerSec} tok/s`,
+    `- **调用拆分**: 主流程 ${o.sessionMainCalls} 次 · ${o.sessionTokens} Token，后台 ${o.sessionBackgroundTokens == null ? '未采集' : o.sessionBackgroundCalls + ' 次 · ' + o.sessionBackgroundTokens + ' Token'}。末轮耗时 ${o.lastTurnMs ? (o.lastTurnMs/1000).toFixed(2)+'s' : '—'}`,
     `- **上下文窗口**: ${formatCompactNumber(o.contextTokens)} / ${formatCompactNumber(o.tokenLimit)} (${o.contextPct}%)${o.compactLimitTokens > 0 ? ` · 压缩红线 ${formatCompactNumber(o.compactLimitTokens)}` : ''}`,
     `- **当前会话 (${sess ? `${sess.title} · ${sess.workspaceName}` : 'N/A'})**: ${formatCompactNumber(o.sessionTokens)} tokens (${o.sessionTurns} 轮 / ${o.sessionTraceCalls || o.sessionSteps} 次调用 / ${o.sessionToolCalls} 次工具, 缓存命中 ${fmtCachePct(o.sessionCacheHitPct)}${sessPointsText})`,
     `- **区间合计 (${snapshot.range})**: ${formatCompactNumber(o.rangeTotalTokens)} tokens · ${o.rangeSessions} 会话 · ${o.rangeSteps} 步 · 缓存命中 ${fmtCachePct(o.cacheHitPct)} (命中 ${formatCompactNumber(o.rangeCachedTokens)} tok)${rangePointsText}${pointsLine}`,
@@ -69,7 +71,7 @@ function formatSummaryMarkdown(snapshot) {
   if (snapshot.modelRanking?.length) {
     lines.push('', '### 模型消耗排行');
     for (const m of snapshot.modelRanking.slice(0, 8)) {
-      const mPts = m.points > 0 ? `, ${m.points} 点` : '';
+      const mPts = m.points > 0 ? `, 约${m.points} 点` : '';
       lines.push(`- \`${m.model}\`: ${formatCompactNumber(m.totalTokens)} tokens (${m.steps} 步, ${m.avgTokPerSec} tok/s, 缓存 ${fmtCachePct(m.cacheHitPct)}${mPts})`);
     }
   }
@@ -100,10 +102,6 @@ export const TOOL_DEFINITIONS = [
           type: 'string',
           description: 'Optional session UUID or hash to inspect.',
         },
-        sessionPoints: {
-          type: 'number',
-          description: 'Optional exact session points consumed reported by host billing API.',
-        },
       },
       additionalProperties: false,
     },
@@ -133,10 +131,6 @@ export const TOOL_DEFINITIONS = [
           type: 'string',
           description: 'Optional session UUID or hash to inspect.',
         },
-        sessionPoints: {
-          type: 'number',
-          description: 'Optional exact session points consumed reported by host billing API.',
-        },
       },
       additionalProperties: false,
     },
@@ -155,6 +149,7 @@ export const TOOL_DEFINITIONS = [
         sessionId: {
           type: 'string',
         },
+        search: { type: 'string', maxLength: 96 },
         liveTurns: {
           type: 'array',
           items: { type: 'object' },
@@ -335,12 +330,15 @@ export function handleJsonRpcMessage(msg, options = {}) {
     }
 
     try {
+      const fromApp = toolName === 'usage_monitor_refresh' || toolName === 'get_usage_pill';
       const snapshot = buildDashboardSnapshot({
+        includeAnalytics: toolName === 'usage_monitor_refresh',
+        search: toolName === 'usage_monitor_refresh' ? args.search : '',
         range: typeof args.range === 'string' ? args.range : '7d',
         sessionId: typeof args.sessionId === 'string' ? args.sessionId : '',
-        liveTurns: Array.isArray(args.liveTurns) ? args.liveTurns : undefined,
+        liveTurns: fromApp && Array.isArray(args.liveTurns) ? args.liveTurns : undefined,
         sessionPoints:
-          typeof args.sessionPoints === 'number' &&
+          fromApp && typeof args.sessionPoints === 'number' &&
           Number.isFinite(args.sessionPoints) &&
           args.sessionPoints >= 0
             ? Number(args.sessionPoints)
@@ -410,12 +408,12 @@ export function handleJsonRpcMessage(msg, options = {}) {
                 { label: '轮次 / 调用', value: `${o.sessionTurns || 0} 轮 / ${o.sessionTraceCalls || o.sessionSteps || 0} 次` },
                 {
                   label: '本会话 / 余额',
-                  value:
-                    o.availablePoints !== null && o.availablePoints !== undefined
-                      ? `${o.sessionPoints || 0} 点 / 余 ${o.availablePoints} 点`
-                      : `${o.sessionToolCalls || 0} 次工具`,
+                  value: [
+                    o.sessionPointsExact ? `${o.sessionPoints} 点` : o.sessionPoints > 0 ? `约 ${o.sessionPoints} 点` : '—',
+                    o.availablePoints == null ? '余额未知' : `余 ${o.availablePoints} 点`,
+                  ].join(' / '),
                 },
-                { label: '本会话总 Token', value: formatCompactNumber(o.sessionTokens || 0) },
+                { label: '主流程 Token', value: formatCompactNumber(o.sessionTokens || 0) },
                 { label: '数据通道', value: sourceTag, tone: o.traceSource === 'live' ? 'green' : 'muted' },
               ],
               note: '点击打开 4 栏完整监控面板',
@@ -448,8 +446,8 @@ export function handleJsonRpcMessage(msg, options = {}) {
                   value: formatCompactNumber(o.sessionCompletionTokens || 0),
                 },
                 {
-                  label: '思考/后台调用',
-                  value: `${formatCompactNumber(o.sessionReasoningTokens || 0)} / ${o.sessionBackgroundCalls || 0}次`,
+                  label: '后台 Token / 调用',
+                  value: o.sessionBackgroundTokens == null ? '—' : `${formatCompactNumber(o.sessionBackgroundTokens)} / ${o.sessionBackgroundCalls}次`,
                 },
               ],
               note: '点击查看底层调用与工具明细',
@@ -465,7 +463,7 @@ export function handleJsonRpcMessage(msg, options = {}) {
               metrics: [
                 { label: ttfbMs > 0 ? '最近首字 TTFT' : '最近一步耗时', value: latencyText },
                 {
-                  label: '平均 TTFT / 总耗时',
+                  label: '平均 TTFT / 末步耗时',
                   value: o.avgTtfbMs > 0
                     ? `${(o.avgTtfbMs / 1000).toFixed(1)}s / ${(durMs / 1000).toFixed(1)}s`
                     : durMs > 0
@@ -533,7 +531,7 @@ export function handleJsonRpcMessage(msg, options = {}) {
       }
 
       const summaryText = formatSummaryMarkdown(snapshot);
-      if (toolName === 'get_usage_summary') {
+      if (toolName === 'get_usage_summary' || toolName === 'open_usage_monitor') {
         return {
           jsonrpc: '2.0',
           id,
@@ -541,6 +539,7 @@ export function handleJsonRpcMessage(msg, options = {}) {
             content: [{ type: 'text', text: summaryText }],
             structuredContent: {
               range: snapshot.range,
+              ...(toolName === 'open_usage_monitor' ? { markdownReport: summaryText, requestPanelData: true } : {}),
               overview: snapshot.overview,
               modelRanking: snapshot.modelRanking.slice(0, 10),
             },

@@ -134,7 +134,6 @@ export function resolveTelemetryRoots({
     resolvedRaccoonRoot = path.join(homeDir, 'Library', 'Application Support', 'office-raccoon');
   }
 
-  const altBoxHome = isDefaultBoxHome ? path.join(homeDir, '.box-agent-raccoon') : '';
 
   const chatDbPath = resolvedRaccoonRoot
     ? pickExisting(
@@ -146,16 +145,15 @@ export function resolveTelemetryRoots({
   const traceDirs = uniqueExistingDirs([
     path.join(resolvedBoxHome, 'log', 'sessions'),
     resolvedRaccoonRoot ? path.join(resolvedRaccoonRoot, 'agent', 'log', 'sessions') : '',
-    altBoxHome ? path.join(altBoxHome, 'log', 'sessions') : '',
   ]);
 
   const permSessionsDirs = uniqueExistingDirs([
     path.join(resolvedBoxHome, 'sessions'),
     resolvedRaccoonRoot ? path.join(resolvedRaccoonRoot, 'agent', 'sessions') : '',
-    altBoxHome ? path.join(altBoxHome, 'sessions') : '',
   ]);
 
   const boxAgentLogPath = pickExisting(
+    resolvedRaccoonRoot ? path.join(resolvedRaccoonRoot, 'logs', 'box-agent-stderr.log') : '',
     path.join(resolvedBoxHome, 'logs', 'box-agent.log'),
     resolvedRaccoonRoot ? path.join(resolvedRaccoonRoot, 'agent', 'logs', 'box-agent.log') : '',
   );
@@ -193,7 +191,8 @@ export function resolveTelemetryRoots({
     leveldbDir,
     modelBindingPath,
     memoryDbPath,
-    traceArchivePath: resolvedDataDir ? path.join(resolvedDataDir, 'trace-archive.json') : '',
+    // The legacy archive could contain records from other desktop profiles.
+    traceArchivePath: resolvedDataDir ? path.join(resolvedDataDir, 'trace-archive-v2.json') : '',
     pointsLedgerPath: resolvedDataDir ? path.join(resolvedDataDir, 'points-ledger.json') : '',
   };
 }
@@ -280,6 +279,9 @@ export function readLocalChatDb(dbPath) {
 
       const rawMsgs = msgsBySession.get(row.id) || [];
       const userByTurn = new Map();
+      const invocations = new Map();
+      const artifacts = new Map();
+      const changes = new Map();
       let lastUserPrompt = '';
       const turns = [];
       let turnIndex = 0;
@@ -307,6 +309,34 @@ export function readLocalChatDb(dbPath) {
 
         for (const st of stages) {
           if (!st || typeof st !== 'object') continue;
+          const detail = st.content || {};
+          if (st.type === 'local_agent_progress') {
+            const items = detail.usage?.skillInvocations;
+            for (const item of Array.isArray(items) ? items : []) {
+              if (!item?.invocationId || !item.skillName) continue;
+              invocations.set(item.invocationId, {
+                name: sanitizeSingleLineText(item.skillName), source: item.activationSource || 'unknown',
+                status: item.status, timestamp: Number(m.updated_at_ms),
+              });
+            }
+          } else if (st.type === 'file') {
+            const id = detail.artifactId || detail.artifact_id || detail.sha256;
+            if (id) {
+              const file = artifacts.get(id) || { revisions: new Map() };
+              const revision = detail.artifactRevisionId || detail.artifact_revision_id || detail.sha256 || id;
+              file.revisions.set(revision, {
+                name: sanitizeSingleLineText(path.basename(String(detail.filename || '文件')), 96),
+                size: Number(detail.size ?? detail.size_bytes) || 0, timestamp: Number(m.updated_at_ms),
+              });
+              artifacts.set(id, file);
+            }
+          } else if (st.type === 'change_set' && detail.operationId) {
+            const summary = detail.summary || {};
+            changes.set(detail.operationId, {
+              added: Number(summary.added) || 0, modified: Number(summary.modified) || 0,
+              deleted: Number(summary.deleted) || 0, timestamp: Number(m.updated_at_ms),
+            });
+          }
           if (st.type === 'local_agent_progress' && st.content?.usage?.tokenUsage) {
             tokenUsage = st.content.usage.tokenUsage;
           } else if (st.type === 'think') {
@@ -375,6 +405,10 @@ export function readLocalChatDb(dbPath) {
         lastChattedAtMs: Number(row.last_chatted_at_ms || row.updated_at_ms || 0),
         userMessageCount: Number(row.user_message_count || 0),
         assistantMessageCount: Number(row.assistant_message_count || 0),
+        activity: {
+          skills: [...invocations.values()], changes: [...changes.values()],
+          files: [...artifacts.values()].map(f => [...f.revisions.values()]),
+        },
         model,
         modelLabel,
         routingMode,
@@ -467,6 +501,8 @@ export function parseTraceFile(filePath, stemSessionId = '') {
     const raw = fs.readFileSync(filePath, 'utf8');
     const reqs = new Map();
     const payloads = new Map();
+    const inFlight = new Map();
+    const recorded = new Set();
     const pendingTools = new Map();
     const knownMcpTools = new Set();
 
@@ -596,17 +632,31 @@ export function parseTraceFile(filePath, stemSessionId = '') {
           parallel: req ? req.parallel : Boolean(d.parallel),
           durationMs: Number(d.duration_ms || 0),
           success: d.success !== false && !d.error,
-          error: d.error ? String(d.error).slice(0, 120) : null,
+          error: d.error ? '工具未成功' : null,
+          exitCode: Number.isInteger(d.exit_code) ? d.exit_code : null,
+          policy: d.policy_decision?.type || '',
           outputChars: rawOut.length,
         });
         pendingTools.delete(tcid);
         continue;
       }
 
-      const cid = obj.llm_call_id;
+      let cid = obj.llm_call_id;
+      // Some clients omit the call ID on payload events. Never guess among parallel requests.
+      if (!cid && ev === 'llm.request_payload' && obj.turn_id && d.model) {
+        const candidates = [...inFlight].filter(([, r]) =>
+          r.turnId === obj.turn_id && r.model === d.model && timestampMs >= r.at);
+        if (candidates.length === 1 && !payloads.has(candidates[0][0])) cid = candidates[0][0];
+      }
       if (!cid) continue;
+      if (ev === 'llm.response' || ev === 'llm.error') {
+        inFlight.delete(cid);
+        if (recorded.has(cid)) continue;
+        recorded.add(cid);
+      }
 
       if (ev === 'llm.request') {
+        inFlight.set(cid, { turnId: obj.turn_id, model: d.model, at: timestampMs });
         const msgs = Array.isArray(d.messages) ? d.messages : [];
         const roleChars = { system: 0, user: 0, assistant: 0, tool: 0 };
         for (const msg of msgs) {
@@ -634,6 +684,7 @@ export function parseTraceFile(filePath, stemSessionId = '') {
         });
       } else if (ev === 'llm.request_payload') {
         payloads.set(cid, {
+          budgetBytes: Number(d.budget_bytes || d.max_body_bytes || 0),
           bodyBytes: Number(d.body_bytes || d.original_body_bytes || 0),
           imageCount: Number(d.image_count || 0),
         });
@@ -660,7 +711,7 @@ export function parseTraceFile(filePath, stemSessionId = '') {
         const completionTokens = Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0;
         const totalTokens = Number(u.total_tokens || promptTokens + completionTokens);
 
-        const rawTtfb = t.first_content_ms ?? t.first_event_ms ?? t.ttfb_ms;
+        const rawTtfb = t.first_content_ms ?? (req.streaming === false ? null : t.first_event_ms ?? t.ttfb_ms);
         const ttfbMs = rawTtfb != null && Number.isFinite(Number(rawTtfb)) ? Math.max(0, Number(rawTtfb)) : null;
         const durationMs = Math.max(0, Number(t.duration_ms || 0));
         const genMs = durationMs > 0 && ttfbMs != null && durationMs > ttfbMs ? durationMs - ttfbMs : durationMs;
@@ -705,6 +756,7 @@ export function parseTraceFile(filePath, stemSessionId = '') {
           overallTokPerSec,
           thinkChars,
           replyChars,
+          budgetBytes: pl.budgetBytes || 0,
           bodyBytes: pl.bodyBytes || 0,
           imageCount: pl.imageCount || 0,
           roleChars: req.roleChars || { system: 0, user: 0, assistant: 0, tool: 0 },
@@ -728,7 +780,7 @@ export function parseTraceFile(filePath, stemSessionId = '') {
           timestampMs,
           model: String(d.model || 'unknown'),
           errorType,
-          errorMessage: String(d.error || '').slice(0, 140),
+
           durationMs,
         });
 
@@ -760,6 +812,7 @@ export function parseTraceFile(filePath, stemSessionId = '') {
           overallTokPerSec: 0,
           thinkChars: 0,
           replyChars: 0,
+          budgetBytes: pl.budgetBytes || 0,
           bodyBytes: pl.bodyBytes || 0,
           imageCount: pl.imageCount || 0,
           roleChars: req.roleChars || { system: 0, user: 0, assistant: 0, tool: 0 },
@@ -867,7 +920,7 @@ function saveTraceArchive(archivePath, archiveObj) {
  * Scan all trace files in `traceDirs`, sync compact privacy-safe telemetry into `trace-archive.json`,
  * and return a fast lookup map keyed by stemId / sessionId / acpSessionId / taskId.
  */
-export function loadTracesAndSyncArchive(traceDirs, archivePath, nowMs = Date.now()) {
+export function loadTracesAndSyncArchive(traceDirs, archivePath, nowMs = Date.now(), profileIds = new Set()) {
   const archive = loadTraceArchive(archivePath);
   let archiveDirty = false;
 
@@ -931,7 +984,22 @@ export function loadTracesAndSyncArchive(traceDirs, archivePath, nowMs = Date.no
   }
 
   const archivedByKey = new Map();
-  for (const [k, entry] of Object.entries(archive.sessions || {})) {
+  // Retain access to earlier local traces, without copying mixed-profile data to v2.
+  const legacy = archivePath && profileIds.size
+    ? loadTraceArchive(path.join(path.dirname(archivePath), 'trace-archive.json')).sessions
+    : {};
+  const entries = new Map(Object.entries(archive.sessions || {}));
+  for (const [key, item] of Object.entries(legacy)) {
+    if (entries.has(key) || !item?.meta) continue;
+    if (![key, item.meta.acpSessionId, item.meta.sessionId, ...(item.meta.taskIds || [])]
+        .some(id => id && profileIds.has(id))) continue;
+    entries.set(key, {
+      ...item,
+      toolCalls: (item.toolCalls || []).map(t => ({ ...t, error: t.error ? '工具未成功' : null })),
+      calls: (item.calls || []).map(c => c.callKind === 'main' ? c : { ...c, ttfbMs: null }),
+    });
+  }
+  for (const [k, entry] of entries) {
     const hydrated = {
       exists: true,
       archived: true,
@@ -963,7 +1031,7 @@ export function loadTracesAndSyncArchive(traceDirs, archivePath, nowMs = Date.no
 
   return {
     liveCount: liveList.length,
-    archivedCount: Object.keys(archive.sessions || {}).length,
+    archivedCount: entries.size,
     resolveTrace(...candidateIds) {
       for (const id of candidateIds) {
         if (!id) continue;
@@ -1229,6 +1297,7 @@ export function readBoxAgentLog(logPath) {
   const fingerprintsBySession = new Map();
   const activePromptBySession = new Map();
   const routingDecisions = [];
+  let lastEventMs = 0;
   let followUpCount = 0;
   let injectedCount = 0;
 
@@ -1237,7 +1306,9 @@ export function readBoxAgentLog(logPath) {
     const tsMatch = line.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/);
     const tsMs = tsMatch ? Date.parse(tsMatch[1]) : 0;
 
+    if (tsMs) lastEventMs = Math.max(tsMs, lastEventMs);
     if (line.includes('llm/cache_fingerprint')) {
+      if (line.includes('payload_redacted')) continue;
       const sid = line.match(/session_id=(\S+)/)?.[1] || '';
       const sysChars = Number(line.match(/system_prompt_chars=(\d+)/)?.[1] || 0);
       const toolCount = Number(line.match(/\btool_count=(\d+)/)?.[1] || 0);
@@ -1312,6 +1383,7 @@ export function readBoxAgentLog(logPath) {
     exists: true,
     fingerprintsBySession,
     activePromptBySession,
+    lastEventMs,
     routingDecisions: routingDecisions.slice(-20),
     followUpCount,
     injectedCount,

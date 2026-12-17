@@ -722,6 +722,28 @@
       z-index: 50;
     }
     .toast.show { opacity: 0.94; }
+    .pane.active { flex: none; }
+    .ins-line, .list-link { display:flex; align-items:center; justify-content:space-between; gap:7px; font-size:11px; color:var(--text-2); min-height:19px; font-variant-numeric:tabular-nums; }
+    .ins-line b, .list-link b { color:var(--text); }
+    .ins-line span:last-child { flex-shrink:0; }
+    .ins-caption { font-size:10.5px; color:var(--text-2); line-height:1.7; overflow-wrap:anywhere; }
+    .ins-divider { margin:6px 0; border-top:1px solid var(--border); }
+    .cut { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .meter { display:flex; gap:2px; overflow:hidden; border-radius:6px; height:6px; margin:6px 0 4px; }
+    .dot-key { display:inline-block; width:7px; height:7px; margin-right:4px; border-radius:2px; }
+    .spark { display:block; width:100%; height:17px; margin-top:4px; }
+    .hours,.days { display:grid; gap:3px; margin:6px 0; grid-template-columns:repeat(24,1fr); }
+    .days { grid-template-columns:repeat(28,1fr); }
+    .hours i,.days i { border-radius:3px; height:12px; }
+    .list-link { width:100%; padding:6px; font:inherit; border:0; border-radius:5px; cursor:pointer; background:transparent; text-align:left; }
+    .list-link:hover { background:var(--hover); }
+    #findSession { color:var(--text); background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:7px; width:100%; }
+    #dropList:empty, #workList:empty { display:none; }
+    #workList { overflow-wrap:anywhere; }
+    #dropList { padding:7px 10px; background:var(--amber-soft); border-radius:7px; }
+    .diag-dot.stale { background:var(--amber); }
+    .diag-detail { white-space:normal; }
+    @media (max-width:450px) { .kpi-grid { grid-template-columns:repeat(2,1fr); } .ins-line { flex-wrap:wrap; } }
   </style>
 </head>
 <body>
@@ -757,6 +779,7 @@
     <section id="pane-realtime" class="pane active">
       <div id="kpiGrid" class="kpi-grid"></div>
       <div id="secondaryStrip" class="strip"></div>
+      <div id="insightCard" class="card" hidden></div>
       <div class="card">
         <div class="card-hd">
           <span class="card-title">上下文窗口</span>
@@ -764,6 +787,7 @@
         </div>
         <div id="ctxBar" class="ctx-bar"></div>
         <div id="ctxLegend" class="legend-grid"></div>
+        <div class="ins-divider"></div><div id="sessionNotes"></div>
       </div>
       <div class="card">
         <div class="card-hd">
@@ -787,7 +811,11 @@
       <div id="statsKpiGrid" class="kpi-grid"></div>
       <div class="card">
         <div class="card-hd">
-          <span class="card-title">每日 Token 趋势</span>
+          <div class="pills" id="seriesMode">
+            <button class="pill active" data-series="totalTokens">每日 Token</button>
+            <button class="pill" data-series="cache">命中率</button>
+            <button class="pill" data-series="points">估算点数</button>
+          </div>
           <span id="trendSubText" class="card-sub">—</span>
         </div>
         <div id="dailyChart" class="chart-wrap"></div>
@@ -804,6 +832,8 @@
         </div>
         <div id="rankList" class="rank-list"></div>
       </div>
+      <div id="performance" class="card"></div>
+      <div id="history" class="card"></div>
     </section>
 
     <section id="pane-steps" class="pane">
@@ -829,6 +859,8 @@
       </div>
 
       <div id="subpane-turns" class="subpane active">
+        <div id="dropList"></div>
+        <div id="childTasks" class="card" hidden></div>
         <div class="table-card">
           <table class="data-table" id="turnsTable">
             <colgroup>
@@ -889,6 +921,7 @@
       </div>
 
       <div id="subpane-summary" class="subpane">
+        <div id="workList" class="card"></div>
         <div class="card">
           <div class="card-hd">
             <span class="card-title">单步走势分析</span>
@@ -921,6 +954,10 @@
     </section>
 
     <section id="pane-control" class="pane">
+      <div class="card">
+        <input id="findSession" type="search" aria-label="查找会话" placeholder="搜索会话标题、工作区、提问摘要或产物文件名" maxlength="96" />
+        <div id="foundSessions"></div>
+      </div>
       <div class="card" style="display:flex;flex-direction:column;gap:10px;">
         <div class="ctrl-group">
           <div>
@@ -951,10 +988,17 @@
       </div>
       <div class="card">
         <div class="card-hd" style="margin-bottom:4px;">
-          <span class="card-title">Markdown 汇总导出</span>
+          <span class="card-title">用量报告</span>
+          <button id="shareBtn" class="pill" type="button">生成匿名图片</button>
           <button id="copyReportBtn" class="btn-primary" type="button">复制报告</button>
         </div>
         <div id="copyStatus" class="ctrl-hint">一键复制当前区间与模型统计报告</div>
+        <div id="shareCard" hidden>
+          <canvas id="shareCanvas" width="960" height="492" style="display:block;width:100%;border-radius:10px;margin:8px 0"></canvas>
+          <div class="ins-line"><span>不含会话标题、模型名称、文件或路径</span>
+            <button class="pill" id="copyImage">复制图片</button><button class="pill" id="saveImage">保存 PNG</button>
+          </div>
+        </div>
         <pre id="reportPre" class="report-pre">暂无数据</pre>
       </div>
     </section>
@@ -975,6 +1019,7 @@
   const state = {
     tab: 'realtime',
     range: '7d',
+    search: '', series: 'totalTokens',
     rankKind: 'model',
     stepsSubTab: 'turns',
     stepModelFilter: '__all__',
@@ -1048,6 +1093,7 @@
       }
     } else if (msg.method === 'ui/notifications/tool-result') {
       const sc = msg.params?.structuredContent;
+      if (sc?.requestPanelData) { refreshData(); return; }
       if (sc && typeof sc === 'object' && sc.overview) {
         state.snapshot = sc;
         if (!state.sessionId && sc.selectedSession?.id) {
@@ -1128,7 +1174,7 @@
   }
 
   async function refreshData() {
-    if (state.loading) return;
+    if (state.loading) { state.again = true; return; }
     state.loading = true;
     const btn = document.getElementById('refreshBtn');
     btn.classList.add('spinning');
@@ -1136,11 +1182,12 @@
       const res = await rpcRequest('tools/call', {
         name: 'usage_monitor_refresh',
         arguments: {
-          range: state.range,
+          range: state.range, search: state.search,
           ...(state.sessionId ? { sessionId: state.sessionId } : {}),
         },
       });
       const sc = res?.structuredContent;
+      if (state.again) return;
       if (sc && sc.overview) {
         state.snapshot = sc;
         if (!state.sessionId && sc.selectedSession?.id) {
@@ -1153,6 +1200,7 @@
     } finally {
       state.loading = false;
       btn.classList.remove('spinning');
+      if (state.again) { state.again = false; refreshData(); }
     }
   }
 
@@ -1199,7 +1247,7 @@
 
     document.getElementById('kpiGrid').innerHTML = [
       {
-        label: hasTtfb ? '输出速度(扣TTFT)' : '输出速度',
+        label: hasTtfb ? '末步生成速度' : '输出速度',
         val: o.lastTokPerSec > 0 ? o.lastTokPerSec : '—',
         unit: o.lastTokPerSec > 0 ? 't/s' : '',
         cls: 'val-green',
@@ -1210,7 +1258,7 @@
         val: latencyVal,
         unit: latencyVal !== '—' ? 's' : '',
         cls: (hasTtfb && o.lastTtfbMs > 5000) ? 'val-amber' : '',
-        sub: o.lastDurationMs > 0 ? `总耗时 ${fmtSec(o.lastDurationMs)}s` : '',
+        sub: o.lastDurationMs > 0 ? `末步 ${fmtSec(o.lastDurationMs)}s` : '',
       },
       {
         label: '缓存命中率',
@@ -1221,8 +1269,8 @@
         sub: o.sessionCacheReported ? `命中 ${fmtTok(o.sessionCachedTokens)}` : '历史未记录',
       },
       {
-        label: '消耗点数',
-        val: o.sessionPoints > 0 ? `${o.sessionPoints}` : '0',
+        label: o.sessionPointsExact ? '会话点数 · 已确认' : '会话点数 · 估算',
+        val: o.sessionPointsExact || o.sessionPoints > 0 ? `${o.sessionPoints}` : '—',
         unit: '点',
         cls: o.sessionPoints > 0 ? 'val-accent' : '',
         title: o.sessionPointsExact ? '来源：客户端计费接口（与标题栏一致）' : '来源：本地余额差值估算',
@@ -1230,11 +1278,12 @@
           ? `余额 ${o.availablePoints} 点`
           : `${o.sessionTurns || 0}轮 / ${o.sessionToolCalls || 0}工具`,
       },
-    ].map((c) => `
+    ].map((c,i) => `
       <div class="kpi-card" ${c.title ? `title="${esc(c.title)}"` : ''}>
         <div class="kpi-label">${esc(c.label)}</div>
         <div class="kpi-value ${c.cls}">${esc(c.val)}<span class="kpi-unit">${esc(c.unit)}</span></div>
         ${c.sub ? `<div class="kpi-sub">${esc(c.sub)}</div>` : ''}
+        ${i < 3 ? spark(sess?.steps || [], ['tokPerSec','ttfbMs','cacheHitPct'][i]) : ''}
       </div>
     `).join('');
 
@@ -1247,9 +1296,9 @@
       none: '暂无记录',
     };
     document.getElementById('secondaryStrip').innerHTML = [
-      { k: '会话总 Token', v: fmtTok(o.sessionTokens || 0) },
+      { k: '主流程 Token', v: fmtTok(o.sessionTokens || 0) },
       { k: '轮次 / 调用', v: `${o.sessionTurns || 0} / ${o.sessionTraceCalls || o.sessionSteps || 0}` },
-      { k: '工具 / 异常', v: `${o.sessionToolCalls || 0} / ${o.sessionErrorCalls || 0}`, cls: o.sessionErrorCalls > 0 ? 'val-red' : '' },
+      { k: '工具 / 模型异常', v: `${o.sessionToolCalls || 0} / ${o.sessionErrorCalls || 0}`, cls: o.sessionErrorCalls > 0 ? 'val-red' : '' },
       { k: '主数据源', v: sourceMap[o.traceSource] || o.traceSource || '—', cls: o.traceSource === 'live' ? 'val-green' : '' },
     ].map((x) => `
       <div class="strip-item">
@@ -1329,11 +1378,11 @@
       b.classList.toggle('active', b.dataset.range === state.range);
     });
     document.getElementById('statsModelBadge').textContent =
-      `均速 ${o.rangeAvgTokPerSec || 0} t/s${o.avgTtfbMs ? ` · 均TTFT ${fmtSec(o.avgTtfbMs)}s` : ''}`;
+      `均速 ${o.rangeAvgTokPerSec || 0} t/s${o.rangeAvgTtfbMs ? ` · 均TTFT ${fmtSec(o.rangeAvgTtfbMs)}s` : ''}`;
 
     const rangeCache = fmtCache(o.cacheHitPct);
     document.getElementById('statsKpiGrid').innerHTML = [
-      { label: '总 Token', val: fmtTok(o.rangeTotalTokens || 0), unit: '', cls: 'val-accent' },
+      { label: '主流程 Token', val: fmtTok(o.rangeTotalTokens || 0), unit: '', cls: 'val-accent' },
       {
         label: '缓存命中',
         val: rangeCache.text,
@@ -1343,8 +1392,8 @@
         sub: o.rangeCachedTokens > 0 ? `命中 ${fmtTok(o.rangeCachedTokens)}` : '',
       },
       {
-        label: '消耗点数',
-        val: `${o.rangePoints || 0}`,
+        label: '已追踪点数',
+        val: o.rangePointsKnown ? `${o.rangePoints}` : '—',
         unit: '点',
         cls: (o.rangePoints || 0) > 0 ? 'val-accent' : '',
         sub: o.availablePoints !== null && o.availablePoints !== undefined
@@ -1366,16 +1415,19 @@
       </div>
     `).join('');
 
-    const series = (snap.dailySeries || []).slice(-14);
+    document.querySelectorAll('[data-series]').forEach(b => b.classList.toggle('active', b.dataset.series === state.series));
+    const series = (snap.dailySeries || []).slice(-14).map(d => ({
+      ...d, value: state.series === 'cache' ? d.cacheHitPct : d[state.series],
+    }));
     document.getElementById('trendSubText').textContent = series.length
-      ? `最近 ${series.length} 天 · 发现 ${o.totalSessionsDiscovered || 0} 会话`
+      ? `最近 ${series.length} 个活跃日`
       : '暂无趋势数据';
 
     const chartEl = document.getElementById('dailyChart');
-    if (!series.length) {
+    if (!series.some(d => d.value != null)) {
       chartEl.innerHTML = '<div class="empty">当前时间范围无调用记录</div>';
     } else {
-      const maxTok = Math.max(1, ...series.map((d) => d.totalTokens));
+      const maxTok = Math.max(1, ...series.map((d) => d.value || 0));
       const W = 490;
       const H = 96;
       const padB = 18;
@@ -1383,14 +1435,14 @@
       const gap = 4;
       const bw = Math.max(8, Math.floor((W - gap * (series.length - 1)) / series.length));
       const rects = series.map((d, idx) => {
-        const h = Math.max(3, Math.round((d.totalTokens / maxTok) * barAreaH));
+        const h = d.value == null ? 0 : Math.max(2, Math.round((d.value / maxTok) * barAreaH));
         const x = idx * (bw + gap);
         const y = barAreaH - h + 4;
         const label = d.date.slice(5);
         return `
           <g>
             <rect x="${x}" y="${y}" width="${bw}" height="${h}" rx="3" fill="var(--accent)" opacity="0.86">
-              <title>${esc(d.date)}: ${fmtTok(d.totalTokens)} tokens (${d.steps} 步)</title>
+              <title>${esc(d.date)}: ${d.value == null ? '未上报' : state.series === 'cache' ? d.value + '%' : state.series === 'points' ? d.value.toFixed(2) + ' 点' : fmtTok(d.value) + ' Token'} (${d.steps} 步)</title>
             </rect>
             ${series.length <= 10 || idx === 0 || idx === series.length - 1 || idx % 2 === 0
               ? `<text x="${x + bw / 2}" y="${H - 3}" text-anchor="middle" font-size="9" fill="var(--text-3)">${esc(label)}</text>`
@@ -1413,25 +1465,25 @@
       rows = (snap.modelRanking || []).slice(0, 8).map((m) => ({
         name: m.model,
         metric: m.totalTokens,
-        meta: `${fmtTok(m.totalTokens)} · ${m.steps}步 · 缓存${fmtCache(m.cacheHitPct).text}${m.points > 0 ? ` · ${m.points}点` : ''}`,
+        meta: `${fmtTok(m.totalTokens)} · ${m.steps}步 · 缓存${fmtCache(m.cacheHitPct).text}${m.points > 0 ? ` · 约${m.points}点` : ''}`,
       }));
     } else if (state.rankKind === 'workspace') {
       rows = (snap.workspaceRanking || []).slice(0, 8).map((w) => ({
         name: w.workspace || w.cwd || 'Unknown',
         metric: w.totalTokens,
-        meta: `${fmtTok(w.totalTokens)} · ${w.sessions}会话${w.points > 0 ? ` · ${w.points}点` : ''}`,
+        meta: `${fmtTok(w.totalTokens)} · ${w.sessions}会话${w.points > 0 ? ` · 约${w.points}点` : ''}`,
       }));
     } else if (state.rankKind === 'tool') {
       rows = (snap.toolRanking || []).slice(0, 10).map((t) => ({
-        name: (t.isMcp ? '[MCP] ' : '') + t.toolName.replace(/^mcp__/, ''),
+        name: (t.isMcp ? '[' + (t.serverName || 'MCP') + '] ' : '') + t.toolName.replace(/^mcp__/, ''),
         metric: t.count,
-        meta: `${t.count}次 · 均${t.avgDurationMs}ms${t.errorCount ? ` · 失败${t.errorCount}` : ''}`,
+        meta: `${t.count}次 · ${fmtTok(t.outputChars)}字符 · 均${t.avgDurationMs}ms${t.errorCount ? ` · 失败${t.errorCount}` : ''}`,
       }));
     } else {
       rows = (snap.sessionRanking || []).slice(0, 8).map((s) => ({
         name: s.title || s.workspaceName || s.hash,
         metric: s.totalTokens,
-        meta: `${fmtTok(s.totalTokens)} · ${s.steps}步 · 缓存${fmtCache(s.cacheHitPct).text}${s.points > 0 ? ` · ${s.points}点` : ''}`,
+        meta: `${fmtTok(s.totalTokens)} · ${s.steps}步 · 缓存${fmtCache(s.cacheHitPct).text}${s.points > 0 ? ` · ${s.pointsExact ? '' : '约'}${s.points}点` : ''}`,
       }));
     }
 
@@ -1594,6 +1646,7 @@
                 <td class="${sc.cls}" title="${esc(sc.title)}">${esc(sc.text)}</td>
                 <td>${esc(fmtDuration(s.durationMs))}</td>
               </tr>
+              ${s.cacheDrop ? `<tr><td colspan="8" class="left val-amber">缓存下降 ${s.cacheDrop.points} 个百分点 · ${esc(s.cacheDrop.signals.join('、') || '原因待确认')}</td></tr>` : ''}
               ${toolsText ? `<tr><td colspan="8" class="left" style="padding:2px 4px 5px;color:var(--text-3);">工具: ${esc(toolsText)}</td></tr>` : ''}
             `;
           })
@@ -1606,6 +1659,7 @@
               <span>轮次 #${t.turn} · ${fmtTime(t.startTimestamp)}${t.ttfbMs !== null && t.ttfbMs !== undefined ? ` · TTFT ${fmtSec(t.ttfbMs)}s` : ''}</span>
               <span>输入 ${fmtTok(t.promptTokens)} · 输出 ${fmtTok(t.completionTokens)}${t.cacheReported ? ` · 缓存 ${fmtTok(t.cachedTokens)}` : ''}</span>
             </div>
+            ${timing(t)}
             <table class="mini-table">
               <colgroup>
                 <col style="width:28px" />
@@ -1828,7 +1882,7 @@
             <td class="left">${esc(sourceLabel)}</td>
             <td>${t.durationMs > 0 ? `${t.durationMs}ms` : '—'}</td>
             <td>${fmtTok(t.outputChars || 0)}</td>
-            <td class="${ok ? 'val-green' : 'val-red'}" title="${esc(t.error || '')}">${ok ? '成功' : '失败'}</td>
+            <td class="${ok ? 'val-green' : 'val-red'}" title="${esc([t.error, t.policy, t.exitCode != null ? '退出码 ' + t.exitCode : '', t.parallel ? '并行' : ''].filter(Boolean).join(' · '))}" >${ok ? '成功' : '失败'}</td>
           </tr>
         `;
       })
@@ -1978,9 +2032,9 @@
           <div class="diag-item">
             <div class="diag-top">
               <span>${esc(s.label)}</span>
-              <span class="diag-dot ${s.exists ? 'on' : 'off'}" title="${s.exists ? '已连接' : '未发现'}"></span>
+              <span class="diag-dot ${s.stale ? 'stale' : s.exists ? 'on' : 'off'}" title="${s.exists ? '已连接' : '未发现'}"></span>
             </div>
-            <div class="diag-detail" title="${esc(s.detail)}">${esc(s.detail)}</div>
+            <div class="diag-detail" title="${esc(s.detail)}">${esc(s.detail)}${s.lastEventMs ? '<br>' + (s.stale ? '超 24h · ' : '') + fmtTime(s.lastEventMs) : ''}</div>
           </div>
         `,
       )
@@ -1989,9 +2043,141 @@
     document.getElementById('reportPre').textContent = snap.markdownReport || '暂无报告';
   }
 
+  function seconds(ms) {
+    return ms == null ? '—' : (ms / 1000).toFixed(2) + 's';
+  }
+
+  function spark(rows, key) {
+    const values = rows.slice(0, 16).reverse().map(s => s[key]).filter(Number.isFinite);
+    if (values.length < 2) return '';
+    const lo = Math.min(...values);
+    const diff = Math.max(...values) - lo;
+    const line = values.map((v,i) => [i * 96 / (values.length - 1), diff ? 15 - 12 * (v - lo) / diff : 9].join(',')).join(' ');
+    return `<svg class="spark" viewBox="0 0 96 18" preserveAspectRatio="none" aria-hidden="true">
+      <polygon points="0,18 ${line} 96,18" fill="currentColor" opacity=".10"/>
+      <polyline points="${line}" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`;
+  }
+
+  function timing(t) {
+    const x = t?.timing;
+    if (!x?.durationMs) return '';
+    const segments = [
+      ['模型', x.modelMs, 'var(--accent)'], ['工具', x.toolMs, 'var(--green)'],
+      ['其他', x.otherMs, 'var(--text-3)'],
+    ].filter(([,n]) => n > 0);
+    const bars = !x.overlapMs && x.otherMs != null ? `<div class="meter">${segments.map(([,ms,color]) =>
+      `<i style="width:${ms * 100 / x.durationMs}%;background:${color}"></i>`).join('')}</div>` : '';
+    return `<div class="ins-line"><b>第 ${t.turn} 轮 · ${seconds(x.durationMs)}</b>
+      <span>${esc(x.source)}${x.parallelMs ? ' · 工具重叠 ' + seconds(x.parallelMs) : ''}${x.overlapMs ? ' · 模型与工具重叠 ' + seconds(x.overlapMs) : ''}</span></div>
+      ${bars}<div class="ins-line">${segments.map(([label,ms,color]) =>
+        `<span><i class="dot-key" style="background:${color}"></i>${label} ${seconds(ms)}</span>`).join('')}</div>`;
+  }
+
+  function renderInsights(snap) {
+    const o = snap.overview;
+    const sess = snap.selectedSession;
+    const x = sess?.insights;
+    const box = document.getElementById('insightCard');
+    box.hidden = !x;
+    const tasks = document.getElementById('childTasks');
+    tasks.hidden = !x?.children.length;
+    const notes = document.getElementById('sessionNotes');
+    notes.innerHTML = '';
+    if (!x) return;
+    const main = o.sessionTokens || 0;
+    const bg = x.backgroundTokens;
+    const total = main + (bg || 0);
+    const coverage = bg == null || x.traceMain === x.mainCalls ? '' : ' · Trace 覆盖 ' + x.traceMain + '/' + x.mainCalls;
+    box.innerHTML = `<div class="ins-line"><span class="card-title">会话用量</span>
+      <span title="主流程加已观测后台调用，未合并子任务">${bg == null ? '仅主流程' : '合计 ' + total.toLocaleString() + ' Token'}${coverage}</span></div>
+      <div class="meter"><i style="width:${total ? main*100/total : 0}%;background:var(--accent)"></i><i style="width:${total ? bg*100/total : 0}%;background:var(--amber)"></i></div>
+      <div class="ins-line"><span><i class="dot-key" style="background:var(--accent)"></i>主流程 ${x.mainCalls} 次 · ${fmtTok(main)}</span>
+      <span><i class="dot-key" style="background:var(--amber)"></i>后台 ${bg == null ? '未采集' : o.sessionBackgroundCalls + ' 次 · ' + fmtTok(bg)}</span></div>
+      ${x.background.length ? `<div class="ins-caption">${x.background.map(r=>esc(r.name)+' '+fmtTok(r.tokens)).join('　')}</div>` : ''}
+      <div class="ins-divider"></div>${timing(sess.turns[0]) || '<span class="ins-caption">等待本轮耗时</span>'}`;
+    if (x.children.length) {
+      tasks.innerHTML = `<div class="ins-line"><b>子任务 · ${x.children.length} 个</b><span>${fmtTok(x.childTokens)} Token · 单独统计</span></div>` +
+        x.children.map((c,i) => `<button class="list-link" data-session="${esc(c.id)}"><span>第 ${Number(c.turn)||'—'} 轮 · 子任务 ${i+1}</span>
+          <span>${c.calls} 次模型 · ${c.tools} 次工具 · ${esc(c.reason || '未记录状态')}</span><b>${fmtTok(c.tokens)} ›</b></button>`).join('');
+    }
+    const payload = sess.traceCalls.find(c => c.callKind === 'main' && c.bodyBytes);
+    const b = sess.latestRequestBudget || sess.steps.find(s => s.budget)?.budget || payload;
+    const lines = [
+      '缓存上报 ' + x.cacheSteps + '/' + o.sessionSteps + ' 步' + (x.uncached != null ? ' · 已上报输入中未命中 ' + fmtTok(x.uncached) : ''),
+      o.compactLimitTokens > 0 && o.remainingToCompactTokens != null && '距压缩阈值 ' + fmtTok(o.remainingToCompactTokens) + ' Token',
+      b && '请求体 ' + (b.bodyBytes / 1024).toFixed(1) + ' KB' + (b.budgetBytes ? ' / ' + (b.budgetBytes / 1000000).toFixed(1) + ' MB' : '') + ' · 图片 ' + b.imageCount + ' 张' + (b.evictedTotal == null ? '' : ' · 累计淘汰 ' + b.evictedTotal + ' 张') + (b.memoryChars ? ' · 记忆 ' + b.memoryChars + ' 字符' : ''),
+      o.sessionPointsExact && o.sessionPoints > 0 && '每点约 ' + fmtTok(main / o.sessionPoints) + ' 主流程 Token',
+      x.failedTools + ' 次工具未成功 · ' + x.cancelled + ' 次模型取消',
+      ...x.compactions.slice(-4).map(c => '第 ' + c.turn + ' 轮压缩 · ' + (c.mode || '未完成') + ' · ' + fmtTok(c.before) + ' → ' + (c.after == null ? '—' : fmtTok(c.after))),
+    ].filter(Boolean);
+    notes.innerHTML = lines.map(l => '<div class="ins-caption">' + esc(l) + '</div>').join('');
+    const drops = sess.turns.flatMap(t => t.steps.filter(s => s.cacheDrop)).slice(0,4);
+    document.getElementById('dropList').innerHTML = drops.map(s =>
+      `<div class="ins-caption"><b class="val-amber">第 ${s.turn} 轮 S${s.step} · 命中率下降 ${s.cacheDrop.points} 个百分点</b>　${esc(s.cacheDrop.signals.join('、') || '原因待确认')}</div>`).join('');
+    document.getElementById('workList').innerHTML = `
+      <div class="ins-line"><b>文件与修改</b><span>${x.files.length} 份文件 · 新增 / 修改 / 删除 ${x.changes.join(' / ')}</span></div>
+      ${x.files.slice(-12).reverse().map(f=>`<div class="ins-line"><span class="cut" title="${esc(f.name)}">${esc(f.name)}</span><span>${f.revisions} 版 · ${(f.size/1024).toFixed(1)} KB</span></div>`).join('')}
+      ${x.skills.length ? '<div class="ins-divider"></div><b>技能激活</b>' : ''}
+      ${x.skills.slice(-12).map(r=>`<div class="ins-line"><span class="cut">${esc(r.name)}</span><span>${esc(r.source)} · ${esc(r.status)}</span></div>`).join('')}`;
+  }
+
+  function renderAnalytics(snap) {
+    const a = snap.analytics;
+    if (!a) return;
+    const o = snap.overview;
+    const modelHtml = a.models.map(m => `
+      <div class="ins-line"><b class="cut" title="${esc(m.model)}">${esc(m.model)}</b><span>${m.n} 次 · P50 ${seconds(m.p50)} · P95 ${seconds(m.p95)}</span></div>
+      <div class="hours">${m.hours.map((h,i) =>
+        `<i title="${i} 时 · ${h.n} 次 · P50 ${seconds(h.p50)} · P95 ${seconds(h.p95)}" style="background:var(--${!h.n ? 'border' : h.p50 > 5000 ? 'red' : h.p50 > 2000 ? 'amber' : 'green'})"></i>`).join('')}</div>
+      <div class="ins-caption">首字超过 5 秒 ${m.slow} 次 · 异常 ${m.errors} 次 · 取消 ${m.cancelled} 次</div>`).join('');
+    document.getElementById('performance').innerHTML = `
+      <div class="ins-line"><b class="card-title">本机响应 · 首字延迟</b><span>0–23 时 · 按小时中位数</span></div>
+      ${modelHtml || '<div class="ins-caption">区间内暂无主调用响应样本</div>'}
+      <div class="ins-caption">绿 ≤ 2s　橙 ≤ 5s　红 &gt; 5s　灰 暂无样本</div>
+      <div class="ins-divider"></div>
+      <div class="ins-line"><span>主流程缓存覆盖 ${a.cacheSteps}/${o.rangeSteps} 步</span><span>后台已观测 ${a.backgroundCalls} 次 · ${fmtTok(a.backgroundTokens)} Token</span></div>
+      <div class="ins-caption">已确认 ${o.rangeConfirmed} 点 · 其余按余额变化或 Token 占比分摊 · ${o.rangePointsKnown}/${o.rangeSessions} 会话有记录</div>`;
+    const peak = Math.max(1, ...a.calendar.map(d=>d.tokens));
+    document.getElementById('history').innerHTML = `
+      <div class="ins-line"><b>近 12 周活跃记录</b><span>${a.calendar.filter(d=>d.tokens>0).length} 个活跃日 · 固定 84 天</span></div>
+      <div class="days">${a.calendar.map(d => `<i title="${esc(d.date)} · ${fmtTok(d.tokens)} Token" style="background:var(--${d.tokens ? 'accent':'border'});opacity:${d.tokens ? .18+.82*Math.sqrt(d.tokens/peak) : 1}"></i>`).join('')}</div>
+      <div class="ins-caption">${a.calendar[0].date} 起 · 每行 4 周 · 颜色越深用量越高</div>
+      <div class="ins-divider"></div>
+      <div class="ins-line"><b>区间产出与技能</b><span>${a.artifacts} 份文件 · ${a.revisions} 个版本</span></div>
+      ${a.skills.slice(0,8).map(s => `<div class="ins-line"><span class="cut">${esc(s.name)}</span><span>${s.count} 次激活 · 预加载 ${s.preloaded} · 成功 ${s.succeeded}</span></div>`).join('')}`;
+  }
+
+  let searchTimer;
+  document.getElementById('findSession').addEventListener('input', e => {
+    state.search = e.target.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(refreshData, 240);
+  });
+  document.addEventListener('click', e => {
+    const el = e.target.closest('[data-session],[data-series]');
+    if (!el) return;
+    if (el.dataset.series) {
+      state.series = el.dataset.series;
+      if (state.snapshot) renderStats(state.snapshot);
+    } else {
+      state.sessionId = el.dataset.session;
+      state.stepModelFilter = '__all__';
+      state.expandedTurns.clear();
+      state.expandedCalls.clear();
+      document.querySelector('[data-tab="realtime"]').click();
+      refreshData();
+    }
+  });
+
   function render() {
     const snap = state.snapshot;
     if (!snap) return;
+    document.getElementById('foundSessions').innerHTML = !state.search ? '' :
+      (snap.matches || []).map(s => `<button class="list-link" data-session="${esc(s.id)}"><span class="cut">${esc(s.title || s.workspaceName || s.id)}</span><b>${fmtTok(s.totalTokens)} ›</b></button>`).join('') || '<div class="ins-caption">没有匹配的会话</div>';
+    document.getElementById('dropList').innerHTML = '';
+    document.getElementById('workList').innerHTML = '';
+    renderInsights(snap);
+    renderAnalytics(snap);
     renderTopBar(snap);
     renderRealtime(snap);
     renderStats(snap);
@@ -2108,6 +2294,7 @@
   document.querySelectorAll('#rangePills .pill').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.range = btn.dataset.range;
+      document.getElementById('shareCard').hidden = true;
       refreshData();
     });
   });
@@ -2247,6 +2434,49 @@
     });
   });
 
+  // Draw only numeric fields and predefined labels, never arbitrary chat or file content.
+  const shareCanvas = document.getElementById('shareCanvas');
+  document.getElementById('shareBtn').addEventListener('click', () => {
+    const snap = state.snapshot;
+    if (!snap) return;
+    const o = snap.overview;
+    const ctx = shareCanvas.getContext('2d');
+    ctx.fillStyle = '#171937';
+    ctx.fillRect(0, 0, 960, 492);
+    function write(x, y, text, size, color) {
+      ctx.fillStyle = color;
+      ctx.font = '600 ' + size + 'px system-ui, sans-serif';
+      ctx.fillText(text, x, y);
+    }
+    write(48, 66, '小浣熊   /   用量报告', 32, '#ffffff');
+    write(628, 64, new Date(snap.generatedAt).toLocaleDateString() + '   ·   ' +
+      ({today:'今天','7d':'近 7 天','30d':'近 30 天',all:'全部'})[snap.range], 24, '#bfc3f6');
+    write(48, 136, '主流程 Token', 25, '#bdc7ff');
+    write(48, 225, Number(o.rangeTotalTokens).toLocaleString(), 76, '#ffffff');
+    const fields = [['会话',o.rangeSessions],['步骤',o.rangeSteps],['缓存命中',fmtCache(o.cacheHitPct).text],
+      ['已追踪点数',o.rangePointsKnown ? o.rangePoints : '—']];
+    fields.forEach(([name,value],i) => {
+      write(48 + i*224, 314, name, 24, '#bdc7ff');
+      write(48 + i*224, 370, String(value), 38, '#8ce5cf');
+    });
+    write(48, 448, '缓存仅统计已上报输入 · 点数可能含估算 · 不含后台 Token', 21, '#bdc7ff');
+    document.getElementById('shareCard').hidden = false;
+    shareCanvas.scrollIntoView({block:'nearest'});
+  });
+  document.getElementById('saveImage').addEventListener('click', () => {
+    const link = document.createElement('a');
+    link.download = 'raccoon-usage.png';
+    link.href = shareCanvas.toDataURL();
+    link.click();
+  });
+  document.getElementById('copyImage').addEventListener('click', async () => {
+    try {
+      const blob = new Promise(resolve => shareCanvas.toBlob(resolve));
+      await navigator.clipboard.write([new ClipboardItem({'image/png': blob})]);
+      showToast('图片已复制');
+    } catch { showToast('宿主限制复制，请尝试保存或截图'); }
+  });
+
   document.getElementById('copyReportBtn').addEventListener('click', async () => {
     const text = state.snapshot?.markdownReport || '';
     const statusEl = document.getElementById('copyStatus');
@@ -2264,7 +2494,7 @@
     try {
       const initRes = await rpcRequest('ui/initialize', {
         protocolVersion: PROTOCOL_VERSION,
-        appInfo: { name: 'Raccoon Usage Monitor', version: '1.6.3' },
+        appInfo: { name: 'Raccoon Usage Monitor', version: '1.7.0' },
         appCapabilities: { availableDisplayModes: ['inline'] },
       });
       if (initRes?.hostContext?.theme) {

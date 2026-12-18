@@ -666,6 +666,7 @@
     }
 
     .ctrl-group { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .ctrl-ledger { flex-wrap: wrap; row-gap: 4px; }
     .ctrl-label { font-size: 11.5px; font-weight: 500; color: var(--text); }
     .ctrl-hint { font-size: 10.5px; color: var(--text-2); }
     .btn-primary {
@@ -705,6 +706,8 @@
       color: var(--text-3);
       flex-shrink: 0;
     }
+    #activeModelFoot { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #updatedFoot { flex-shrink: 0; margin-left: 8px; }
     .toast {
       position: fixed;
       bottom: 34px;
@@ -959,10 +962,10 @@
         <div id="foundSessions"></div>
       </div>
       <div class="card" style="display:flex;flex-direction:column;gap:10px;">
-        <div class="ctrl-group">
+        <div class="ctrl-group ctrl-ledger">
           <div>
             <div class="ctrl-label">算力点数账本</div>
-            <div class="ctrl-hint">只读读取客户端本地算力点数余额与历史会话消耗</div>
+            <div class="ctrl-hint">会话点数优先使用客户端数据，余额缓存可能有延迟</div>
           </div>
           <span id="pointsLedgerSummary" style="font-size:11.5px;font-weight:600;color:var(--text);">—</span>
         </div>
@@ -1130,8 +1133,13 @@
     if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
     const n = Number(v);
     if (n <= 0) return '0 点';
-    const text = Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, '');
-    return `${text} 点`;
+    return `${Number(n.toFixed(2))} 点`;
+  }
+
+  function turnPointsText(t, overview) {
+    if (!t.pointsAllocated) return '—';
+    if (overview.sessionPointsExact && overview.sessionPoints === 0) return '0 点';
+    return `约 ${fmtPts(t.pointsEst)}`;
   }
 
   function fmtSec(ms) {
@@ -1233,8 +1241,11 @@
       snap.selectedSession?.stepCount ?? snap.selectedSession?.steps?.length ?? 0,
     );
     document.getElementById('stepsTabLabel').textContent = `调用明细 (${callsCount})`;
-    document.getElementById('activeModelFoot').textContent =
-      `模型: ${snap.overview?.modelLabel || snap.overview?.activeModel || 'N/A'}`;
+    const { activeModel, modelLabel } = snap.overview;
+    const preset = modelLabel && modelLabel !== activeModel ? ` · 配置名 ${modelLabel}` : '';
+    const modelFoot = document.getElementById('activeModelFoot');
+    modelFoot.textContent = `模型 ${activeModel}${preset}`;
+    modelFoot.title = modelFoot.textContent;
     document.getElementById('updatedFoot').textContent = `更新于 ${fmtTime(snap.generatedAt)}`;
   }
 
@@ -1244,6 +1255,12 @@
     const hasTtfb = o.lastTtfbMs !== null && o.lastTtfbMs !== undefined;
     const latencyVal = hasTtfb ? fmtSec(o.lastTtfbMs) : fmtSec(o.lastDurationMs);
     const cache = fmtCache(o.sessionCacheHitPct);
+    const known = o.sessionPointsExact || o.sessionPoints > 0;
+    const status = o.sessionPointsCached ? '上次确认' : o.sessionPointsExact ? '已确认' : known ? '估算' : '未获取';
+    const source = o.sessionPointsCached ? '沿用上次保存的会话点数'
+      : o.sessionPointsExact ? '点数来自客户端计费接口'
+      : known ? '根据本地余额变化估算' : '暂无客户端点数或本地估算';
+    const customHint = o.customModel ? '当前使用自定义模型，只统计小浣熊扣除的积分。' : '';
 
     document.getElementById('kpiGrid').innerHTML = [
       {
@@ -1269,14 +1286,14 @@
         sub: o.sessionCacheReported ? `命中 ${fmtTok(o.sessionCachedTokens)}` : '历史未记录',
       },
       {
-        label: o.sessionPointsExact ? '会话点数 · 已确认' : '会话点数 · 估算',
-        val: o.sessionPointsExact || o.sessionPoints > 0 ? `${o.sessionPoints}` : '—',
-        unit: '点',
+        label: `会话点数 · ${status}`,
+        val: known ? `${o.sessionPoints}` : '—',
+        unit: known ? '点' : '',
         cls: o.sessionPoints > 0 ? 'val-accent' : '',
-        title: o.sessionPointsExact ? '来源：客户端计费接口（与标题栏一致）' : '来源：本地余额差值估算',
-        sub: o.availablePoints !== null && o.availablePoints !== undefined
-          ? `余额 ${o.availablePoints} 点`
-          : `${o.sessionTurns || 0}轮 / ${o.sessionToolCalls || 0}工具`,
+        title: `${customHint}${source}。`,
+        sub: o.customModel && o.sessionPointsExact && o.sessionPoints === 0
+          ? '自定义模型'
+          : o.availablePoints != null ? `缓存余额 ${o.availablePoints} 点` : '余额未知',
       },
     ].map((c,i) => `
       <div class="kpi-card" ${c.title ? `title="${esc(c.title)}"` : ''}>
@@ -1397,8 +1414,8 @@
         unit: '点',
         cls: (o.rangePoints || 0) > 0 ? 'val-accent' : '',
         sub: o.availablePoints !== null && o.availablePoints !== undefined
-          ? `余 ${o.availablePoints} 点${o.totalTrackedPoints > 0 ? ` · 累计 ${o.totalTrackedPoints}` : ''}`
-          : (o.totalTrackedPoints > 0 ? `累计已追踪 ${o.totalTrackedPoints} 点` : ''),
+          ? `缓存余额 ${o.availablePoints} 点`
+          : '余额未知',
       },
       {
         label: '会话 / 步数',
@@ -1483,7 +1500,7 @@
       rows = (snap.sessionRanking || []).slice(0, 8).map((s) => ({
         name: s.title || s.workspaceName || s.hash,
         metric: s.totalTokens,
-        meta: `${fmtTok(s.totalTokens)} · ${s.steps}步 · 缓存${fmtCache(s.cacheHitPct).text}${s.points > 0 ? ` · ${s.pointsExact ? '' : '约'}${s.points}点` : ''}`,
+        meta: `${fmtTok(s.totalTokens)} · ${s.steps}步 · 缓存${fmtCache(s.cacheHitPct).text}${s.pointsExact || s.points > 0 ? ` · ${s.pointsExact ? '' : '约'}${s.points}点` : ''}`,
       }));
     }
 
@@ -1611,10 +1628,10 @@
         const deltaTitle = t.isCompaction
           ? `触发上下文压缩（末态上下文 ${fmtTok(t.endContextTokens)}）`
           : `本轮净增上下文（末态 ${fmtTok(t.endContextTokens)}）`;
-        const ptsText = t.pointsAllocated && t.pointsEst > 0 ? `~${t.pointsEst}点` : '—';
-        const ptsTitle = t.pointsAllocated && t.pointsEst > 0
-          ? '按客户端会话总扣点与各轮非缓存 token 权重分摊估算'
-          : '客户端本地暂未记录该会话点数字段';
+        const ptsText = turnPointsText(t, snap.overview);
+        const ptsTitle = !t.pointsAllocated ? '未获取到会话点数'
+          : snap.overview.sessionPoints === 0 ? '客户端确认的会话总点数为 0'
+          : '根据会话总点数，按各轮未缓存输入和加权输出估算';
         const rowHtml = `
           <tr class="main-row ${isExp ? 'expanded' : ''}" data-turn="${t.turn}">
             <td class="left"><span class="chev">${isExp ? '▾' : '›'}</span><span class="turn-num">#${t.turn}</span></td>
@@ -2007,17 +2024,14 @@
 
   function renderControl(snap) {
     const o = snap.overview || {};
-    const ledgerParts = [];
-    if (o.availablePoints !== null && o.availablePoints !== undefined) {
-      ledgerParts.push(`余额 ${o.availablePoints} 点`);
-    }
+    const ledgerParts = [o.availablePoints == null ? '余额未知' : `缓存余额 ${o.availablePoints} 点`];
     if (o.enterpriseTopupPoints !== null && o.enterpriseTopupPoints !== undefined && o.enterpriseTopupPoints > 0) {
       ledgerParts.push(`企业充值 ${o.enterpriseTopupPoints} 点`);
     }
-    if (o.totalTrackedPoints > 0) {
-      ledgerParts.push(`累计已追踪 ${o.totalTrackedPoints} 点`);
+    if (o.confirmedSessionCount || o.totalTrackedPoints > 0) {
+      ledgerParts.push(`累计已追踪 ${fmtPts(o.totalTrackedPoints)}`);
     }
-    document.getElementById('pointsLedgerSummary').textContent = ledgerParts.length ? ledgerParts.join(' · ') : '暂未读取到点数账本';
+    document.getElementById('pointsLedgerSummary').textContent = ledgerParts.join(' · ');
 
     document.querySelectorAll('#pollPills .pill').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.poll) === state.pollMs);
@@ -2025,7 +2039,7 @@
 
     const sources = snap.diagnostics?.sources || [];
     const activeCount = sources.filter((s) => s.exists).length;
-    document.getElementById('diagSummaryText').textContent = `${activeCount} / ${sources.length} 源在线`;
+    document.getElementById('diagSummaryText').textContent = `${activeCount} / ${sources.length} 个数据源可用`;
     document.getElementById('diagGrid').innerHTML = sources
       .map(
         (s) => `
@@ -2227,14 +2241,15 @@
     if (!sess) return '';
     const lines = [
       `## 会话调用明细: ${sess.title || sess.workspaceName}`,
-      `- 会话总 Token: ${fmtTok(sess.totalTokens)} (${sess.turnCount} 轮 / ${Math.max(sess.traceCallCount || 0, sess.stepCount)} 次调用) · 均速 ${sess.avgTokPerSec || 0} tok/s · 缓存 ${fmtCache(sess.cacheHitPct).text}${sess.points > 0 ? ` · 消耗 ${sess.points} 点算力` : ''}`,
+      `- 会话总 Token: ${fmtTok(sess.totalTokens)} (${sess.turnCount} 轮 / ${Math.max(sess.traceCallCount || 0, sess.stepCount)} 次调用) · 均速 ${sess.avgTokPerSec || 0} tok/s · 缓存 ${fmtCache(sess.cacheHitPct).text}`,
+      `- 会话点数 ${snap.overview.sessionPointsExact ? fmtPts(sess.points) : sess.points > 0 ? '约 ' + fmtPts(sess.points) : '未知'}`,
       '',
       '| 轮次 | 步数 | 耗时 | 上下文末态 | 净变动 | 缓存 | 估算点数 |',
       '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
     ];
     for (const t of turnsByModel.slice(0, 80)) {
       lines.push(
-        `| #${t.turn} | ${t.stepCount} | ${fmtDuration(t.durationMs)} | ${fmtTok(t.endContextTokens)} | ${fmtDelta(t.contextDelta)} | ${fmtCache(t.cacheHitPct).text} | ${t.pointsAllocated && t.pointsEst > 0 ? `~${t.pointsEst}点` : '—'} |`,
+        `| #${t.turn} | ${t.stepCount} | ${fmtDuration(t.durationMs)} | ${fmtTok(t.endContextTokens)} | ${fmtDelta(t.contextDelta)} | ${fmtCache(t.cacheHitPct).text} | ${turnPointsText(t, snap.overview)} |`,
       );
     }
     if (callsByModel.length) {

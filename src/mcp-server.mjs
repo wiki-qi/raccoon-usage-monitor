@@ -54,14 +54,15 @@ function formatSummaryMarkdown(snapshot) {
   const ttfbText = o.lastTtfbMs !== null && o.lastTtfbMs !== undefined ? `${(o.lastTtfbMs / 1000).toFixed(2)}s` : '—';
   const pointsLine =
     o.availablePoints !== null && o.availablePoints !== undefined
-      ? ` · 当前算力余额 ${o.availablePoints} 点`
-      : '';
+      ? ` · 本地缓存余额 ${o.availablePoints} 点`
+      : ' · 余额未知';
   const sessPointsText = o.sessionPointsExact || o.sessionPoints > 0
-    ? `, ${o.sessionPointsExact ? '已确认' : '估算'} ${o.sessionPoints} 点算力` : '';
-  const rangePointsText = o.rangePoints > 0 ? ` · 区间已追踪 ${o.rangePoints} 点（已确认 ${o.rangeConfirmed} 点）` : '';
+    ? `, ${o.sessionPointsCached ? '上次确认' : o.sessionPointsExact ? '已确认' : '估算'} ${o.sessionPoints} 点算力`
+    : ', 会话点数未知';
+  const rangePointsText = o.rangePointsKnown ? ` · 区间已追踪 ${o.rangePoints} 点（已确认 ${o.rangeConfirmed} 点）` : '';
   const lines = [
     `## 小浣熊用量监控报告 (${snapshot.range})`,
-    `- **当前/最新模型**: \`${o.activeModel}\`${o.modelLabel ? ` (${o.modelLabel})` : ''}`,
+    `- **当前/最新模型**: \`${o.activeModel}\`${o.modelLabel && o.modelLabel !== o.activeModel ? `（配置名 ${o.modelLabel}）` : ''}`,
     `- **末步生成速率 / TTFT / 耗时**: ${o.lastTokPerSec} tok/s (TTFT ${ttfbText}, 耗时 ${(o.lastDurationMs / 1000).toFixed(2)}s) · 会话均速 ${o.sessionAvgTokPerSec} tok/s`,
     `- **调用拆分**: 主流程 ${o.sessionMainCalls} 次 · ${o.sessionTokens} Token，后台 ${o.sessionBackgroundTokens == null ? '未采集' : o.sessionBackgroundCalls + ' 次 · ' + o.sessionBackgroundTokens + ' Token'}。末轮耗时 ${o.lastTurnMs ? (o.lastTurnMs/1000).toFixed(2)+'s' : '—'}`,
     `- **上下文窗口**: ${formatCompactNumber(o.contextTokens)} / ${formatCompactNumber(o.tokenLimit)} (${o.contextPct}%)${o.compactLimitTokens > 0 ? ` · 压缩红线 ${formatCompactNumber(o.compactLimitTokens)}` : ''}`,
@@ -404,13 +405,13 @@ export function handleJsonRpcMessage(msg, options = {}) {
                   value: runningCount > 0 ? `进行中 (${runningCount})` : '空闲',
                   tone: runningCount > 0 ? 'green' : 'muted',
                 },
-                { label: '当前模型', value: o.modelLabel || o.activeModel || '—', tone: 'accent' },
+                { label: '当前模型', value: o.activeModel, tone: 'accent' },
                 { label: '轮次 / 调用', value: `${o.sessionTurns || 0} 轮 / ${o.sessionTraceCalls || o.sessionSteps || 0} 次` },
                 {
                   label: '本会话 / 余额',
                   value: [
-                    o.sessionPointsExact ? `${o.sessionPoints} 点` : o.sessionPoints > 0 ? `约 ${o.sessionPoints} 点` : '—',
-                    o.availablePoints == null ? '余额未知' : `余 ${o.availablePoints} 点`,
+                    o.sessionPointsExact ? `${o.sessionPointsCached ? '上次 ' : ''}${o.sessionPoints} 点` : o.sessionPoints > 0 ? `约 ${o.sessionPoints} 点` : '—',
+                    o.availablePoints == null ? '余额未知' : `缓存余额 ${o.availablePoints} 点`,
                   ].join(' / '),
                 },
                 { label: '主流程 Token', value: formatCompactNumber(o.sessionTokens || 0) },
@@ -425,7 +426,7 @@ export function handleJsonRpcMessage(msg, options = {}) {
             tone: tokSec > 0 ? 'green' : 'muted',
             preview: {
               title: ttfbMs > 0 ? '生成速度详情 (已扣 TTFT)' : '生成速度详情',
-              subtitle: o.modelLabel || o.activeModel || '—',
+              subtitle: o.activeModel,
               metrics: [
                 { label: ttfbMs > 0 ? '纯生成速度' : '最近一步速度', value: speedText, tone: tokSec > 0 ? 'green' : 'muted' },
                 {

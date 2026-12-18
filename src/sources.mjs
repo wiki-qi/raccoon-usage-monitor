@@ -411,6 +411,8 @@ export function readLocalChatDb(dbPath) {
         },
         model,
         modelLabel,
+        customModel: mb.source === 'profile' && typeof mb.profileId === 'string' &&
+          Boolean(mb.profileId.trim()) && !mb.profileId.startsWith('hosted:'),
         routingMode,
         contextWindow,
         maxTokens,
@@ -1087,56 +1089,52 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
     exactBySession: {},
     pointsBySession: {},
   };
+  const ledger = loadPointsLedger(ledgerPath);
+  const exactBySession = Object.fromEntries(
+    Object.entries(ledger.exactBySession).filter(([, value]) => Number.isFinite(value) && value >= 0),
+  );
+  if (
+    hostExactPoints &&
+    typeof hostExactPoints.sessionId === 'string' &&
+    hostExactPoints.sessionId.trim() &&
+    typeof hostExactPoints.points === 'number' &&
+    Number.isFinite(hostExactPoints.points) &&
+    hostExactPoints.points >= 0
+  ) {
+    exactBySession[hostExactPoints.sessionId.trim()] = Math.round(hostExactPoints.points * 100) / 100;
+  }
+
+  const persistLedger = (nextLedger) => {
+    if (!ledgerPath || JSON.stringify(ledger) === JSON.stringify(nextLedger)) return;
+    try {
+      fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+      fs.writeFileSync(ledgerPath, JSON.stringify(nextLedger, null, 2), 'utf8');
+    } catch {
+      // ignore ledger write error
+    }
+  };
+
+  const finalize = (basePointsBySession, nextLedger, extras = {}) => {
+    persistLedger(nextLedger);
+    const pointsBySession = { ...basePointsBySession, ...exactBySession };
+    const totalTrackedPoints = Object.values(pointsBySession).reduce(
+      (acc, v) => acc + (Number(v) || 0),
+      0,
+    );
+    return {
+      ...empty,
+      ...extras,
+      exactBySession,
+      totalTrackedPoints,
+      pointsBySession,
+    };
+  };
+
+  const fromLedger = (extras) =>
+    finalize(ledger.archivedBySession, { ...ledger, exactBySession }, extras);
+
+  if (!exists) return fromLedger();
   try {
-    const ledger = loadPointsLedger(ledgerPath);
-    const exactBySession = { ...(ledger.exactBySession || {}) };
-    if (
-      hostExactPoints &&
-      typeof hostExactPoints.sessionId === 'string' &&
-      hostExactPoints.sessionId.trim() &&
-      typeof hostExactPoints.points === 'number' &&
-      Number.isFinite(hostExactPoints.points) &&
-      hostExactPoints.points >= 0
-    ) {
-      exactBySession[hostExactPoints.sessionId.trim()] = Math.round(hostExactPoints.points * 100) / 100;
-    }
-
-    const persistLedger = (nextLedger) => {
-      if (!ledgerPath || JSON.stringify(ledger) === JSON.stringify(nextLedger)) return;
-      try {
-        fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-        fs.writeFileSync(ledgerPath, JSON.stringify(nextLedger, null, 2), 'utf8');
-      } catch {
-        // ignore ledger write error
-      }
-    };
-
-    const finalize = (basePointsBySession, nextLedger, extras = {}) => {
-      persistLedger(nextLedger);
-      const pointsBySession = { ...basePointsBySession };
-      for (const [sid, pts] of Object.entries(exactBySession)) {
-        pointsBySession[sid] = Number(pts) || 0;
-      }
-      const totalTrackedPoints = Object.values(pointsBySession).reduce(
-        (acc, v) => acc + (Number(v) || 0),
-        0,
-      );
-      return {
-        ...empty,
-        ...extras,
-        exactBySession,
-        totalTrackedPoints,
-        pointsBySession,
-      };
-    };
-
-    if (!leveldbDir || !exists) {
-      return finalize(
-        { ...ledger.archivedBySession },
-        { ...ledger, version: 1, exactBySession },
-      );
-    }
-
     const files = fs
       .readdirSync(leveldbDir)
       .filter((name) => name.endsWith('.log'))
@@ -1146,24 +1144,13 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
         return { name, full, mtimeMs: st.mtimeMs, size: st.size };
       })
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    if (!files.length) {
-      return finalize(
-        { ...ledger.archivedBySession },
-        { ...ledger, version: 1, exactBySession },
-      );
-    }
+    if (!files.length) return fromLedger();
 
     const newest = files[0];
     const maxBytes = 4 * 1024 * 1024;
     const rawText =
       newest.size <= maxBytes ? fs.readFileSync(newest.full, 'latin1') : readTailText(newest.full, maxBytes);
-    if (!rawText) {
-      return finalize(
-        { ...ledger.archivedBySession },
-        { ...ledger, version: 1, exactBySession },
-        { leveldbMtimeMs: newest.mtimeMs },
-      );
-    }
+    if (!rawText) return fromLedger({ leveldbMtimeMs: newest.mtimeMs });
 
     const events = [];
     const sessRe =
@@ -1204,7 +1191,8 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
     let currentSessionId = seedSessionId;
     const activeBySession = {};
     let lastTouchedSessionId = currentSessionId;
-    let availablePoints = prevPoints;
+    // A previous file's last balance can seed deltas, but is not a reading from this log.
+    let availablePoints = null;
 
     for (const ev of events) {
       if (ev.kind === 'snap') {
@@ -1230,7 +1218,7 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
         name: newest.name,
         seedBalance,
         seedSessionId,
-        lastBalance: availablePoints,
+        lastBalance: prevPoints,
         lastSessionId: currentSessionId,
         bySession: activeBySession,
       },
@@ -1249,7 +1237,8 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
       enterpriseTopupPoints,
     });
   } catch {
-    return empty;
+    // Chromium can rotate the file between listing and reading it. Keep host totals.
+    return fromLedger();
   }
 }
 

@@ -158,30 +158,23 @@ function toPublicStep(s) {
   };
 }
 
-function allocateSessionPoints(sessionPoints, turnsList) {
-  const pts = Number(sessionPoints) || 0;
-  if (!Array.isArray(turnsList) || turnsList.length === 0) return;
-  if (pts <= 0) {
-    for (const t of turnsList) {
-      t.pointsEst = null;
-      t.pointsAllocated = false;
-    }
-    return;
-  }
+function allocateSessionPoints({ points, pointsExact, turnsList }) {
+  // Unknown totals leave the rollup's null estimates intact. A confirmed 0 is data.
+  if (!turnsList.length || (!pointsExact && !(points > 0))) return;
   const weights = turnsList.map((t) =>
     Math.max(1, (t.promptTokens - (t.cachedTokens || 0)) + (t.completionTokens || 0) * 4),
   );
   const weightSum = weights.reduce((a, b) => a + b, 0) || 1;
-  let assignedTenths = 0;
-  const totalTenths = Math.round(pts * 10);
+  // Match the precision of sessionPoints. Round cumulative shares so the sum is preserved.
+  let cumulativeWeight = 0;
+  let assigned = 0;
+  const total = Math.round(points * 100);
   for (let i = 0; i < turnsList.length; i += 1) {
-    const tenths =
-      i === turnsList.length - 1
-        ? Math.max(0, totalTenths - assignedTenths)
-        : Math.min(totalTenths - assignedTenths, Math.round((weights[i] / weightSum) * totalTenths));
-    assignedTenths += tenths;
-    turnsList[i].pointsEst = Number((tenths / 10).toFixed(1));
+    cumulativeWeight += weights[i];
+    const share = Math.round((cumulativeWeight / weightSum) * total);
+    turnsList[i].pointsEst = (share - assigned) / 100;
     turnsList[i].pointsAllocated = true;
+    assigned = share;
   }
 }
 
@@ -1198,7 +1191,6 @@ function reconcileSessionWithLiveTurns(session, liveTurns) {
 
   if (!changed) return session;
   const rollups = buildSessionRollups(clonedSteps, session.turnPrompts || {}, session.title);
-  allocateSessionPoints(session.points, rollups.turnsList);
   return {
     ...session,
     steps: clonedSteps,
@@ -1281,7 +1273,6 @@ function buildEphemeralSessionFromLiveTurns(sessionId, liveTurns, lsPoints, envD
   const pointsExact = Boolean(
     lsPoints.exactBySession && Object.prototype.hasOwnProperty.call(lsPoints.exactBySession, sessionId),
   );
-  allocateSessionPoints(points, rollups.turnsList);
 
   return {
     id: sessionId,
@@ -1676,7 +1667,6 @@ export function buildDashboardSnapshot({
       lsPoints.exactBySession && Object.prototype.hasOwnProperty.call(lsPoints.exactBySession, sqlSess.id),
     );
     const sessPoints = Number(lsPoints.pointsBySession?.[sqlSess.id] || 0);
-    allocateSessionPoints(sessPoints, rollups.turnsList);
 
     const traceCalls = (trace?.calls || []).map((tc) => ({
       callId: tc.callId,
@@ -1730,6 +1720,7 @@ export function buildDashboardSnapshot({
       workspaceName: safeBaseName(workspaceDir),
       chatType: sqlSess.chatType,
       modelLabel: sqlSess.modelLabel,
+      customModel: sqlSess.customModel,
       routingMode: sqlSess.routingMode,
       executionProfile: trace?.meta?.executionProfile || '',
       traceSource: traceRes.source || (perm ? 'permanent' : 'sqlite'),
@@ -1811,7 +1802,6 @@ export function buildDashboardSnapshot({
       lsPoints.exactBySession && Object.prototype.hasOwnProperty.call(lsPoints.exactBySession, perm.id),
     );
     const permPoints = Number(lsPoints.pointsBySession?.[perm.id] || 0);
-    allocateSessionPoints(permPoints, rollups.turnsList);
     const traceCalls = (trace?.calls || []).map((tc) => ({
       ...tc,
       timestamp: tc.timestampMs,
@@ -1923,7 +1913,7 @@ export function buildDashboardSnapshot({
 
   if (chosen) {
     decorateTurns(chosen);
-    allocateSessionPoints(chosen.points, chosen.turnsList);
+    allocateSessionPoints(chosen);
   }
   const insights = chosen ? sessionInsights(chosen) : null;
   const startMs = resolveRangeStartMs(validRange, nowMs);
@@ -2175,7 +2165,7 @@ export function buildDashboardSnapshot({
       cacheHitPct: calcCacheHitPct(m.cachedTokens, m.reportedCachePromptTokens, m.cacheReported),
       reasoningTokens: m.reasoningTokens,
       steps: m.steps,
-      points: Math.round(m.points * 10) / 10,
+      points: +m.points.toFixed(2),
       avgTokPerSec:
         m.speedMs > 0 && m.speedTokens > 0
           ? Number((m.speedTokens / (m.speedMs / 1000)).toFixed(1))
@@ -2249,6 +2239,9 @@ export function buildDashboardSnapshot({
     contains(s.title) || contains(s.cwd) || s.turnsList.some(t => contains(t.promptPreview)) ||
     s.activity?.files.some(revs => revs.some(f => contains(f.name)))
   ).slice(0, 30).map(({ id, title, workspaceName, totalTokens }) => ({ id, title, workspaceName, totalTokens }));
+  // The client may know the billing total before the chat or its first step is on disk.
+  const confirmedPoints = lsPoints.exactBySession[chosen?.id || requestedSessionId];
+  const confirmedSessionCount = Object.keys(lsPoints.exactBySession).length;
   const diagnostics = {
     sources: [
       {
@@ -2277,17 +2270,16 @@ export function buildDashboardSnapshot({
       },
       {
         key: 'points',
-        label: '算力点数 (LevelDB)',
-        exists: lsPoints.exists,
+        label: '本地余额缓存',
+        exists: lsPoints.availablePoints !== null,
         detail: (() => {
           const base =
             lsPoints.availablePoints !== null
               ? `余额 ${lsPoints.availablePoints} 点`
               : lsPoints.exists
-                ? '未发现点数事件'
-                : '未配置桌面目录';
-          const exactCount = Object.keys(lsPoints.exactBySession || {}).length;
-          return exactCount > 0 ? `${base} · 已校准 ${exactCount} 会话` : base;
+                ? '当前日志中没有余额'
+                : '未找到余额缓存目录';
+          return confirmedSessionCount > 0 ? `${base} · 已确认 ${confirmedSessionCount} 个会话的点数` : base;
         })(),
       },
       {
@@ -2316,8 +2308,9 @@ export function buildDashboardSnapshot({
     requestedSessionId,
     sessionFound: Boolean(chosen),
     overview: {
-      activeModel: chosen?.activeModel || envData.defaultModel || 'N/A',
+      activeModel: chosen?.activeModel || (requestedSessionId ? '' : envData.defaultModel) || 'N/A',
       modelLabel: chosen?.modelLabel || '',
+      customModel: Boolean(chosen?.customModel),
       lastTokPerSec: chosen?.lastTokPerSec || 0,
       sessionAvgTokPerSec: chosen?.avgTokPerSec || 0,
       rangeAvgTokPerSec,
@@ -2344,11 +2337,13 @@ export function buildDashboardSnapshot({
       sessionErrorCalls,
       sessionBackgroundCalls,
       sessionToolCalls: chosen?.toolCallCount || 0,
-      sessionPoints: chosen?.points || 0,
-      sessionPointsExact: Boolean(chosen?.pointsExact),
+      sessionPoints: chosen?.points ?? (Number.isFinite(confirmedPoints) ? confirmedPoints : 0),
+      sessionPointsExact: Number.isFinite(confirmedPoints),
+      sessionPointsCached: Number.isFinite(confirmedPoints) && !hostExactPoints,
       availablePoints: lsPoints.availablePoints,
       enterpriseTopupPoints: lsPoints.enterpriseTopupPoints ?? null,
       totalTrackedPoints: lsPoints.totalTrackedPoints || 0,
+      confirmedSessionCount,
       rangePoints: +rangePoints.toFixed(2), rangeConfirmed: +rangeConfirmed.toFixed(2), rangePointsKnown,
       rangeAvgTtfbMs, sessionBackgroundTokens: insights?.backgroundTokens ?? null,
       sessionMainCalls: insights?.mainCalls || 0,

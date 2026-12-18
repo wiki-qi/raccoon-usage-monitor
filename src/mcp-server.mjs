@@ -72,7 +72,7 @@ function formatSummaryMarkdown(snapshot) {
   if (snapshot.modelRanking?.length) {
     lines.push('', '### 模型消耗排行');
     for (const m of snapshot.modelRanking.slice(0, 8)) {
-      const mPts = m.points > 0 ? `, 约${m.points} 点` : '';
+      const mPts = m.pointsKnown ? `, ${m.pointsExact ? '' : '约'}${m.points} 点` : '';
       lines.push(`- \`${m.model}\`: ${formatCompactNumber(m.totalTokens)} tokens (${m.steps} 步, ${m.avgTokPerSec} tok/s, 缓存 ${fmtCachePct(m.cacheHitPct)}${mPts})`);
     }
   }

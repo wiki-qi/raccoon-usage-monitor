@@ -1565,6 +1565,21 @@ function loadPermanentIndex(permDirs) {
   };
 }
 
+// Selection and billing must agree on the owner of each alias. Never attribute
+// a shared alias to an arbitrary chat based on its last update time.
+function sessionIdResolver(sessions) {
+  const owners = new Map();
+  for (const session of sessions) {
+    for (const alias of [session.acpSessionId, session.hash, ...(session.aliases || [])]) {
+      if (!alias) continue;
+      const shared = owners.has(alias) && owners.get(alias) !== session.id;
+      owners.set(alias, shared ? null : session.id);
+    }
+  }
+  for (const session of sessions) owners.set(session.id, session.id);
+  return id => owners.get(id) || id;
+}
+
 /**
  * Scan all 6 local telemetry sources and build a unified snapshot.
  */
@@ -1589,11 +1604,6 @@ export function buildDashboardSnapshot({
     ...permIndex.list.map(s => s.id),
   ].filter(Boolean));
   const traceCatalog = loadTracesAndSyncArchive(roots.traceDirs, roots.traceArchivePath, nowMs, profileIds);
-  const hostExactPoints =
-    sessionId && typeof sessionPoints === 'number' && Number.isFinite(sessionPoints) && sessionPoints >= 0
-      ? { sessionId, points: Number(sessionPoints) }
-      : null;
-  const lsPoints = readLocalStoragePoints(roots.leveldbDir, roots.pointsLedgerPath, hostExactPoints);
   const logData = readBoxAgentLog(roots.boxAgentLogPath);
   const envData = readEnvironmentSources(roots.modelBindingPath, roots.memoryDbPath);
 
@@ -1663,11 +1673,6 @@ export function buildDashboardSnapshot({
       new Set([...(perm?.usedSkills || []), ...(fp?.filteredSkills || [])]),
     );
 
-    const sessPointsExact = Boolean(
-      lsPoints.exactBySession && Object.prototype.hasOwnProperty.call(lsPoints.exactBySession, sqlSess.id),
-    );
-    const sessPoints = Number(lsPoints.pointsBySession?.[sqlSess.id] || 0);
-
     const traceCalls = (trace?.calls || []).map((tc) => ({
       callId: tc.callId,
       turnId: tc.turnId,
@@ -1724,8 +1729,6 @@ export function buildDashboardSnapshot({
       routingMode: sqlSess.routingMode,
       executionProfile: trace?.meta?.executionProfile || '',
       traceSource: traceRes.source || (perm ? 'permanent' : 'sqlite'),
-      points: sessPoints,
-      pointsExact: sessPointsExact,
       createdAt: sqlSess.createdAtMs || perm?.createdAt || trace?.createdAtMs || nowMs,
       updatedAt:
         Math.max(
@@ -1798,10 +1801,6 @@ export function buildDashboardSnapshot({
       ? buildStepsFromTrace(trace, perm.tokenLimit)
       : enrichStepsWithTraceAndSqlite(perm.steps, trace, null);
     const rollups = buildSessionRollups(steps, perm.turnPrompts, perm.title);
-    const permPointsExact = Boolean(
-      lsPoints.exactBySession && Object.prototype.hasOwnProperty.call(lsPoints.exactBySession, perm.id),
-    );
-    const permPoints = Number(lsPoints.pointsBySession?.[perm.id] || 0);
     const traceCalls = (trace?.calls || []).map((tc) => ({
       ...tc,
       timestamp: tc.timestampMs,
@@ -1823,8 +1822,6 @@ export function buildDashboardSnapshot({
       routingMode: '',
       executionProfile: trace?.meta?.executionProfile || '',
       traceSource: traceRes.source || 'permanent',
-      points: permPoints,
-      pointsExact: permPointsExact,
       createdAt: perm.createdAt,
       updatedAt: Math.max(perm.updatedAt, trace?.updatedAtMs || 0),
       turnCount: perm.turnCount,
@@ -1874,16 +1871,20 @@ export function buildDashboardSnapshot({
   sessions.sort((a, b) => b.updatedAt - a.updatedAt);
 
   const requestedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+  const resolveId = sessionIdResolver(sessions);
+  const selectedId = resolveId(requestedSessionId);
+  const hostExactPoints = selectedId && Number.isFinite(sessionPoints) && sessionPoints >= 0
+    ? { sessionId: selectedId, points: sessionPoints }
+    : null;
+  const lsPoints = readLocalStoragePoints(roots.leveldbDir, roots.pointsLedgerPath, hostExactPoints, resolveId);
+  for (const session of sessions) {
+    session.pointsExact = Object.hasOwn(lsPoints.exactBySession, session.id);
+    session.points = lsPoints.pointsBySession[session.id] ?? 0;
+  }
   let chosen = null;
 
   if (requestedSessionId) {
-    const chosenIdx = sessions.findIndex(
-      (s) =>
-        s.id === requestedSessionId ||
-        s.acpSessionId === requestedSessionId ||
-        s.hash === requestedSessionId ||
-        s.aliases?.includes(requestedSessionId),
-    );
+    const chosenIdx = sessions.findIndex(s => s.id === selectedId);
     if (chosenIdx >= 0) {
       if (Array.isArray(liveTurns) && liveTurns.length > 0) {
         sessions[chosenIdx] = reconcileSessionWithLiveTurns(sessions[chosenIdx], liveTurns);
@@ -1944,6 +1945,8 @@ export function buildDashboardSnapshot({
   const rangeSessionIds = new Set();
 
   for (const sess of sessions) {
+    const pointsKnown = sess.pointsExact || sess.points > 0;
+    const confirmedZero = sess.pointsExact && sess.points === 0;
     let sessInRange = false;
     let sessInRangeSteps = 0;
     let sessInRangePromptTokens = 0;
@@ -2027,7 +2030,9 @@ export function buildDashboardSnapshot({
         speedTokens: 0,
         speedMs: 0,
         points: 0,
+        allZero: true,
       };
+      mRow.allZero &&= confirmedZero;
       mRow.promptTokens += st.promptTokens;
       mRow.completionTokens += st.completionTokens;
       mRow.totalTokens += st.totalTokens;
@@ -2059,7 +2064,9 @@ export function buildDashboardSnapshot({
         speedTokens: 0,
         speedMs: 0,
         points: 0,
+        allZero: true,
       };
+      wRow.allZero &&= confirmedZero;
       wRow.sessionIds.add(sess.id);
       wRow.promptTokens += st.promptTokens;
       wRow.completionTokens += st.completionTokens;
@@ -2083,11 +2090,11 @@ export function buildDashboardSnapshot({
       const fraction = complete ? 1 : sess.totalTokens > 0 ? sessInRangeTokens / sess.totalTokens : 0;
       const sPts = Number(sess.points || 0) * fraction;
       if (sess.pointsExact && complete) rangeConfirmed += sPts;
-      if (sess.pointsExact || sess.points > 0) rangePointsKnown++;
+      if (pointsKnown) rangePointsKnown++;
       for (const st of sess.steps) {
         if (st.timestamp < startMs || st.timestamp > nowMs) continue;
         const day = dailyMap.get(dayKey(st.timestamp || sess.updatedAt));
-        if (day && sess.totalTokens && (sess.pointsExact || sess.points > 0))
+        if (day && sess.totalTokens && pointsKnown)
           day.points = (day.points || 0) + sess.points * st.totalTokens / sess.totalTokens;
       }
       rangePoints += sPts;
@@ -2139,7 +2146,7 @@ export function buildDashboardSnapshot({
           sessInRangeCacheReported,
         ),
         steps: sessInRangeSteps,
-        points: +sPts.toFixed(2), pointsExact: complete && Boolean(sess.pointsExact),
+        points: +sPts.toFixed(2), pointsKnown, pointsExact: confirmedZero || (complete && sess.pointsExact),
         updatedAt: sessInRangeUpdatedAt || sess.updatedAt,
       });
     }
@@ -2166,6 +2173,8 @@ export function buildDashboardSnapshot({
       reasoningTokens: m.reasoningTokens,
       steps: m.steps,
       points: +m.points.toFixed(2),
+      pointsKnown: m.points > 0 || m.allZero,
+      pointsExact: m.allZero,
       avgTokPerSec:
         m.speedMs > 0 && m.speedTokens > 0
           ? Number((m.speedTokens / (m.speedMs / 1000)).toFixed(1))
@@ -2186,6 +2195,8 @@ export function buildDashboardSnapshot({
       cacheHitPct: calcCacheHitPct(w.cachedTokens, w.reportedCachePromptTokens, w.cacheReported),
       steps: w.steps,
       points: +w.points.toFixed(2),
+      pointsKnown: w.points > 0 || w.allZero,
+      pointsExact: w.allZero,
       avgTokPerSec:
         w.speedMs > 0 && w.speedTokens > 0
           ? Number((w.speedTokens / (w.speedMs / 1000)).toFixed(1))

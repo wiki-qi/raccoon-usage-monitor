@@ -1136,6 +1136,11 @@
     return `${Number(n.toFixed(2))} 点`;
   }
 
+  function rankPointsText(row) {
+    if (!row.pointsKnown && !row.pointsExact && !(row.points > 0)) return '';
+    return ` · ${row.pointsExact ? '' : '约'}${fmtPts(row.points)}`;
+  }
+
   function turnPointsText(t, overview) {
     if (!t.pointsAllocated) return '—';
     if (overview.sessionPointsExact && overview.sessionPoints === 0) return '0 点';
@@ -1482,13 +1487,13 @@
       rows = (snap.modelRanking || []).slice(0, 8).map((m) => ({
         name: m.model,
         metric: m.totalTokens,
-        meta: `${fmtTok(m.totalTokens)} · ${m.steps}步 · 缓存${fmtCache(m.cacheHitPct).text}${m.points > 0 ? ` · 约${m.points}点` : ''}`,
+        meta: `${fmtTok(m.totalTokens)} · ${m.steps}步 · 缓存${fmtCache(m.cacheHitPct).text}${rankPointsText(m)}`,
       }));
     } else if (state.rankKind === 'workspace') {
       rows = (snap.workspaceRanking || []).slice(0, 8).map((w) => ({
         name: w.workspace || w.cwd || 'Unknown',
         metric: w.totalTokens,
-        meta: `${fmtTok(w.totalTokens)} · ${w.sessions}会话${w.points > 0 ? ` · 约${w.points}点` : ''}`,
+        meta: `${fmtTok(w.totalTokens)} · ${w.sessions}会话${rankPointsText(w)}`,
       }));
     } else if (state.rankKind === 'tool') {
       rows = (snap.toolRanking || []).slice(0, 10).map((t) => ({
@@ -1500,7 +1505,7 @@
       rows = (snap.sessionRanking || []).slice(0, 8).map((s) => ({
         name: s.title || s.workspaceName || s.hash,
         metric: s.totalTokens,
-        meta: `${fmtTok(s.totalTokens)} · ${s.steps}步 · 缓存${fmtCache(s.cacheHitPct).text}${s.pointsExact || s.points > 0 ? ` · ${s.pointsExact ? '' : '约'}${s.points}点` : ''}`,
+        meta: `${fmtTok(s.totalTokens)} · ${s.steps}步 · 缓存${fmtCache(s.cacheHitPct).text}${rankPointsText(s)}`,
       }));
     }
 
@@ -1983,7 +1988,7 @@
               <div class="model-card">
                 <div class="model-card-top">
                   <span class="model-card-name" title="${esc(m.model)}">${esc(m.model)}</span>
-                  <span class="model-card-cost">${esc(m.points > 0 ? fmtPts(m.points) : `${m.avgTokPerSec || 0} t/s`)}</span>
+                  <span class="model-card-cost">${esc(snap.overview.sessionPointsExact && sess.points === 0 ? '0 点' : `${m.avgTokPerSec || 0} t/s`)}</span>
                 </div>
                 <div class="model-card-grid">
                   <span>调用: <b>${m.turns}轮 / ${m.steps}步</b></span>

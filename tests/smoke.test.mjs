@@ -19,6 +19,9 @@ const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.dirname(TESTS_DIR);
 const MCP_SERVER_PATH = path.join(PLUGIN_ROOT, 'src', 'mcp-server.mjs');
 
+// The test process must never read or overwrite the installed plugin's ledger.
+delete process.env.USAGE_MONITOR_DATA_DIR;
+
 function makeTempBoxHome({ omitCache = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rum-test-'));
   const sessionDir = path.join(root, 'sessions', 'deadbeef01');
@@ -486,6 +489,74 @@ test('collector fuses all 6 local sources, resolves desktop->acp ID, tracks TTFT
   }
 });
 
+test('desktop, ACP and hash readings replace one cumulative charge, including zero', (t) => {
+  const fix = makeSixSourceFixture();
+  t.after(() => fs.rmSync(fix.tmp, { recursive: true, force: true }));
+  const read = (sessionId, sessionPoints) => buildDashboardSnapshot({
+    boxAgentHome: fix.boxHome, raccoonRoot: fix.raccoonRoot, dataDir: fix.dataDir,
+    sessionId, sessionPoints,
+  });
+  const first = read(fix.desktopId, 7);
+  assert.equal(first.overview.totalTrackedPoints, 7);
+  for (const [id, points] of [[fix.acpId, 11], [first.selectedSession.hash, 0]]) {
+    const snap = read(id, points);
+    assert.equal(snap.selectedSession.id, fix.desktopId);
+    assert.equal(snap.selectedSession.points, points);
+    assert.equal(snap.overview.sessionPointsExact, true);
+    assert.equal(snap.overview.sessionPointsCached, false);
+    assert.equal(snap.overview.rangePoints, points);
+    assert.equal(snap.overview.totalTrackedPoints, points);
+    assert.equal(snap.overview.confirmedSessionCount, 1);
+    const cached = read(fix.desktopId);
+    assert.equal(cached.overview.sessionPoints, points);
+    assert.equal(cached.overview.sessionPointsCached, true);
+  }
+  const ledger = JSON.parse(fs.readFileSync(path.join(fix.dataDir, 'points-ledger.json'), 'utf8'));
+  assert.deepEqual(ledger.exactBySession, { [fix.desktopId]: 0 });
+});
+
+test('legacy ledger aliases collapse without dropping unrelated charges or adding estimates', (t) => {
+  const fix = makeSixSourceFixture();
+  t.after(() => fs.rmSync(fix.tmp, { recursive: true, force: true }));
+  const ledger = path.join(fix.dataDir, 'points-ledger.json');
+  const options = { boxAgentHome: fix.boxHome, raccoonRoot: fix.raccoonRoot, dataDir: fix.dataDir };
+  for (const [entries, expected] of [
+    [{ [fix.acpId]: 0 }, 0],
+    [{ [fix.desktopId]: 11, [fix.acpId]: 7 }, 11],
+    [{ [fix.acpId]: 7, [fix.desktopId]: 11 }, 11],
+  ]) {
+    fs.writeFileSync(ledger, JSON.stringify({
+      exactBySession: { ...entries, other: 2 }, archivedBySession: { [fix.acpId]: 4 },
+    }));
+    const snap = buildDashboardSnapshot({ ...options, sessionId: fix.desktopId });
+    assert.equal(snap.overview.sessionPoints, expected);
+    assert.equal(snap.overview.totalTrackedPoints, expected + 2);
+    assert.equal(snap.overview.confirmedSessionCount, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ledger, 'utf8')).exactBySession,
+      { [fix.desktopId]: expected, other: 2 });
+  }
+});
+
+test('shared aliases do not select a chat or turn an incomplete ranking into a confirmed zero', (t) => {
+  const fix = makeSixSourceFixture();
+  t.after(() => fs.rmSync(fix.tmp, { recursive: true, force: true }));
+  const db = new DatabaseSync(path.join(fix.raccoonRoot, 'local-chat.sqlite3'));
+  db.exec(`INSERT INTO sessions SELECT 'second', title, chat_type, available, workspace_dir,
+    created_at_ms, updated_at_ms, last_chatted_at_ms, user_message_count, assistant_message_count,
+    payload_json FROM sessions`);
+  db.close();
+  const options = { boxAgentHome: fix.boxHome, raccoonRoot: fix.raccoonRoot, dataDir: fix.dataDir };
+  const shared = buildDashboardSnapshot({ ...options, sessionId: fix.acpId, sessionPoints: 9 });
+  assert.equal(shared.selectedSession, null);
+  const mixed = buildDashboardSnapshot({ ...options, sessionId: fix.desktopId, sessionPoints: 0 });
+  assert.equal(mixed.workspaceRanking[0].sessions, 2);
+  assert.equal(mixed.workspaceRanking[0].pointsKnown, false);
+  assert.equal(mixed.modelRanking[0].pointsKnown, false);
+  const both = buildDashboardSnapshot({ ...options, sessionId: 'second', sessionPoints: 0 });
+  assert.equal(both.workspaceRanking[0].pointsExact, true);
+  assert.equal(both.modelRanking[0].pointsExact, true);
+});
+
 test('host zero, missing points and small confirmed amounts stay distinct without a balance', (t) => {
   const fix = makeSixSourceFixture();
   t.after(() => fs.rmSync(fix.tmp, { recursive: true, force: true }));
@@ -502,6 +573,13 @@ test('host zero, missing points and small confirmed amounts stay distinct withou
   assert.equal(missing.diagnostics.sources.find(s => s.key === 'points').exists, false);
 
   const zero = call('usage_monitor_refresh', 0);
+  for (const key of ['modelRanking', 'workspaceRanking', 'sessionRanking']) {
+    assert.equal(missing[key][0].pointsKnown, false, key);
+    assert.equal(zero[key][0].pointsKnown, true, key);
+    assert.equal(zero[key][0].points, 0, key);
+  }
+  assert.doesNotMatch(missing.markdownReport, /缓存 [^\n]*, 0 点\)/);
+  assert.match(zero.markdownReport, /缓存 [^\n]*, 0 点\)/);
   assert.equal(zero.overview.sessionPointsExact, true);
   assert.equal(zero.overview.sessionPoints, 0);
   assert.equal(zero.selectedSession.turns[0].pointsEst, 0);
@@ -558,16 +636,19 @@ test('a custom model is context, never evidence of a zero charge', (t) => {
     '$.clientBinding.modelBinding.profileId', 'custom-example',
     '$.modelDisplaySnapshot.label', 'My preset')`).run();
   db.close();
-  const options = { boxAgentHome: fix.boxHome, raccoonRoot: fix.raccoonRoot, sessionId: fix.desktopId };
+  const options = { boxAgentHome: fix.boxHome, raccoonRoot: fix.raccoonRoot, sessionId: fix.desktopId, dataDir: fix.dataDir };
+  const estimated = buildDashboardSnapshot(options);
+  assert.equal(estimated.overview.sessionPoints, 12);
+  assert.equal(estimated.overview.sessionPointsExact, false);
   const snap = buildDashboardSnapshot({ ...options, sessionPoints: 3 });
   assert.equal(snap.overview.customModel, true);
   assert.equal(snap.overview.modelLabel, 'My preset');
   assert.equal(snap.overview.activeModel, 'sn-deepseek-v4-1-flash-1214');
   assert.equal(snap.overview.sessionPoints, 3);
   assert.equal(snap.overview.sessionPointsExact, true);
-  const estimated = buildDashboardSnapshot(options);
-  assert.equal(estimated.overview.sessionPoints, 12);
-  assert.equal(estimated.overview.sessionPointsExact, false);
+  const cached = buildDashboardSnapshot(options);
+  assert.equal(cached.overview.sessionPoints, 3);
+  assert.equal(cached.overview.sessionPointsCached, true);
 });
 
 test('collector emits null cacheHitPct when omitted in session.jsonl and reconciles via liveTurns without mutating cache', () => {

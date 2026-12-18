@@ -1077,7 +1077,7 @@ function loadPointsLedger(ledgerPath) {
  * Source 4: Read `available_points` and per-session points consumption from Chromium Local Storage LevelDB `.log`,
  * overlaid with authoritative per-session points passed from the host billing API when available.
  */
-export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoints = null) {
+export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoints = null, resolveId = id => id) {
   const exists = Boolean(leveldbDir && fs.existsSync(leveldbDir));
   const empty = {
     exists,
@@ -1090,9 +1090,14 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
     pointsBySession: {},
   };
   const ledger = loadPointsLedger(ledgerPath);
-  const exactBySession = Object.fromEntries(
-    Object.entries(ledger.exactBySession).filter(([, value]) => Number.isFinite(value) && value >= 0),
-  );
+  // Old ledgers have cumulative readings but no timestamps. Prefer a canonical
+  // entry over its aliases until the host provides a fresh reading (including 0).
+  const confirmed = new Map();
+  for (const [id, value] of Object.entries(ledger.exactBySession)) {
+    if (!Number.isFinite(value) || value < 0) continue;
+    const owner = resolveId(id);
+    if (id === owner || !confirmed.has(owner)) confirmed.set(owner, value);
+  }
   if (
     hostExactPoints &&
     typeof hostExactPoints.sessionId === 'string' &&
@@ -1101,8 +1106,9 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
     Number.isFinite(hostExactPoints.points) &&
     hostExactPoints.points >= 0
   ) {
-    exactBySession[hostExactPoints.sessionId.trim()] = Math.round(hostExactPoints.points * 100) / 100;
+    confirmed.set(resolveId(hostExactPoints.sessionId.trim()), Math.round(hostExactPoints.points * 100) / 100);
   }
+  const exactBySession = Object.fromEntries(confirmed);
 
   const persistLedger = (nextLedger) => {
     if (!ledgerPath || JSON.stringify(ledger) === JSON.stringify(nextLedger)) return;
@@ -1116,7 +1122,14 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
 
   const finalize = (basePointsBySession, nextLedger, extras = {}) => {
     persistLedger(nextLedger);
-    const pointsBySession = { ...basePointsBySession, ...exactBySession };
+    // Balance deltas are additive. A confirmed total supersedes all of the
+    // session's deltas, even when the log used a different ID.
+    const estimates = new Map();
+    for (const [id, delta] of Object.entries(basePointsBySession)) {
+      const owner = resolveId(id);
+      if (!confirmed.has(owner)) estimates.set(owner, (estimates.get(owner) || 0) + (Number(delta) || 0));
+    }
+    const pointsBySession = { ...Object.fromEntries(estimates), ...exactBySession };
     const totalTrackedPoints = Object.values(pointsBySession).reduce(
       (acc, v) => acc + (Number(v) || 0),
       0,

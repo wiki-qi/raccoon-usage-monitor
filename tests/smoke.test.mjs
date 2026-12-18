@@ -832,7 +832,7 @@ test('mcp-server stdio protocol, MCP Apps resource, liveTurns badge, and clean s
 
     const pluginManifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
     const raccoonExt = pluginManifest.extensions?.['com.raccoon'];
-    assert.equal(pluginManifest.version, '1.7.0');
+    assert.equal(pluginManifest.version, '1.8.0');
     assert.equal(raccoonExt?.slots, undefined);
     const header = raccoonExt?.conversationHeader;
     assert.ok(header && typeof header === 'object');

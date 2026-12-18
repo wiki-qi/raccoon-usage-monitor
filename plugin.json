@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "raccoon-usage-monitor",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Monitor Box-Agent generation speed (tok/s), TTFT latency, prompt cache hit rate, context window breakdown, session history, and compute points usage via MCP Apps.",
   "author": {
     "name": "Raccoon Desktop Team"

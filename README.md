@@ -1,13 +1,20 @@
-# 小浣熊用量监控 · 1.7.0
+# 小浣熊用量监控 · 1.8.0
 
 面向支持标准插件的商汤小浣熊桌面客户端。插件通过本地 Node.js 运行 MCP stdio 服务，提供标题栏胶囊与四个 MCP Apps 页面。无需安装 npm 依赖。
 
 ## 安装与升级
 
 1. 使用带有内置 `node:sqlite` 的 Node.js，建议使用 Node 24 或更新版本。确认桌面进程能找到 `node`。
-2. 将发布包解压到独立目录，在支持插件的客户端中安装包含 `plugin.json` 的目录，启用后打开本地会话。仓库目录也可以直接用于开发。
+2. 在项目根目录执行 `node scripts/build-plugin.mjs`，从客户端选择 `dist/raccoon-usage-monitor` 安装。更新时先停用旧版，确认替换后再启用。构建目录只包含运行文件，避免每次校验插件时遍历 Git 历史。
 3. 打开标题栏胶囊，在「控制中心」检查数据源和已确认点数的会话数。宿主需支持 `extensions["com.raccoon"].conversationHeader`、MCP Apps、`liveTurns` 和 `sessionPoints` 才能提供全部实时数据。
 4. 升级时沿用插件数据目录。新版本写入 `trace-archive-v2.json`，只读回查旧归档中能匹配当前主库或永久日志的条目。保留原有 `trace-archive.json` 和 `points-ledger.json`，不要随发布包分发。
+
+## 刷新与缓存
+
+- 面板默认按活动情况刷新。打开或近期有新活动时每 3 秒刷新，连续 15 秒无活动后改为每 15 秒刷新，用量统计每 30 秒刷新。可在控制中心改成固定间隔或关闭。页面隐藏或选中文本时暂停定时刷新。标题栏调用频率由客户端控制。
+- 未变化的面板只返回数据版本和刷新时间。切换标签时渲染该页。长表先显示 40 行，可按每批 40 行继续加载。服务端保留最近 120 轮、250 次调用和 200 条工具记录的原有上限。
+- 首次扫描按 64 KiB 分块读取。进程内最多保留 256 份解析状态，追加时校验文件身份与尾部边界。截断、替换、状态被淘汰或重启后第一次遇到追加的文件，可能重扫该文件。Trace 归档和派生索引首次立即写入，随后合并为每文件最多每 10 秒落盘一次，正常退出时补写。强制结束进程可能丢失最后一批尚未归档的事件，原日志仍在时可重建。
+- `permanent-index-v1.json` 保存会话统计和提问所在的字节位置，`chat-index-v1.json` 保存 SQLite 的助手消息统计，`badge-index-v1.json` 保存最近一次胶囊摘要。文件签名、记账输入、会话、时间窗口等发生变化会触发重新计算。索引不保存提问或回答正文，但可能包含工作区路径、会话标题、文件名等本机元数据。请勿随包分发。关闭插件后可删除这三份派生索引重建，保留积分账本和 Trace 归档。
 
 ## 四个页面
 
@@ -43,7 +50,7 @@
 | 运行日志 | ~/Library/Application Support/office-raccoon/logs/box-agent-stderr.log，找不到时回退到 ~/.box-agent/logs/box-agent.log |
 | 模型与记忆 | 桌面数据目录下的 default-session-model-binding.json 和 memory/memory-v2.sqlite |
 
-可通过 BOX_AGENT_HOME 和 RACCOON_DATA_DIR 指定其他测试目录。插件只读客户端源文件，仅在 USAGE_MONITOR_DATA_DIR 保存归档和积分账本。插件本身不发起网络请求，宿主可独立请求会话计费接口。
+可通过 BOX_AGENT_HOME 和 RACCOON_DATA_DIR 指定其他测试目录。插件只读客户端源文件，仅在 USAGE_MONITOR_DATA_DIR 保存派生索引、归档和积分账本。插件本身不发起网络请求，宿主可独立请求会话计费接口。
 
 本地面板可显示提问摘要、工作区、会话标题和文件名。面向模型的打开工具与摘要工具返回汇总，不传整份历史明细，不接受校准点数。Markdown 和 CSV 可能含会话、模型和工具标识，分享前请检查内容。
 
@@ -51,7 +58,13 @@
 
 ```bash
 node --test tests/*.mjs
-box-agent-acp --inspect-standard-plugin "$PWD" --with-diagnostics
+node scripts/build-plugin.mjs
+box-agent-acp --inspect-standard-plugin "$PWD/dist/raccoon-usage-monitor" --with-diagnostics
+node scripts/benchmark.mjs
 ```
 
-测试包含隔离样例、MCP stdio、归档回退、会话隔离、并行计时、工具去重和跨天统计。若本机存在普通版数据，测试也会只读检查实际快照。发布目录包含 plugin.json、mcp.json、skills、src 和 README.md。
+测试包含隔离样例、MCP stdio、归档回退、会话隔离、并行计时、工具去重和跨天统计。若本机存在普通版数据，测试也会只读检查实际快照。发布目录包含 plugin.json、mcp.json、skills 和 src。
+
+压测脚本可传入旧版插件目录作为首个参数，指定 `RUM_SESSION_ID` 选择会话。它会在独立临时目录中启动新进程，测量首次运行、三次重启以及每轮预热后的 20 组胶囊和面板请求。建议用固定数据副本比较，期间有新增请求或跨统计窗口时，指标一致性检查可能失败。
+
+[查看 1.8.0 性能对比与测试范围](PERFORMANCE.md)

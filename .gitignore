@@ -4,3 +4,8 @@ node_modules/
 points-ledger.json
 trace-archive.json
 trace-archive-v2.json
+
+/dist/
+permanent-index-v1.json
+chat-index-v1.json
+badge-index-v1.json

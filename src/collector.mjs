@@ -19,7 +19,10 @@ import {
 
 import { decorateTurns, sessionInsights, rangeInsights } from './insights.mjs';
 
+import { fileSignature, signature, scanJsonl, remember, saveIndex, readPreviews } from './telemetry-cache.mjs';
+
 const parsedFileCache = new Map();
+const promptOffsets = new WeakMap();
 
 export function resolveBoxAgentHome(env = process.env) {
   const explicit = String(env?.BOX_AGENT_HOME || '').trim();
@@ -211,10 +214,7 @@ function buildSessionRollups(steps, turnPrompts = {}, defaultTitle = '') {
       ttfbSumMs += s.ttfbMs;
       ttfbCount += 1;
     }
-    const genDurationMs =
-      typeof s.ttfbMs === 'number' && s.ttfbMs > 0 && s.durationMs > s.ttfbMs
-        ? s.durationMs - s.ttfbMs
-        : s.durationMs;
+    const genDurationMs = generationMs(s);
     if (genDurationMs > 0 && s.completionTokens > 0) {
       speedTokens += s.completionTokens;
       speedMs += genDurationMs;
@@ -420,15 +420,16 @@ function buildSessionRollups(steps, turnPrompts = {}, defaultTitle = '') {
  */
 export function parseSessionFile(filePath, hash) {
   const stat = fs.statSync(filePath);
-  const sig = `${stat.mtimeMs}:${stat.size}`;
+  const sig = signature(stat);
   const cached = parsedFileCache.get(filePath);
-  if (cached && cached.sig === sig) {
-    return cached.summary;
-  }
+  if (cached?.sig === sig && cached.summary.hash === hash) return cached.summary;
+  const summary = scanJsonl(filePath, stat, () => permanentParser(hash, stat));
+  remember(parsedFileCache, filePath, { sig, summary }, 256);
+  return summary;
+}
 
-  const raw = fs.readFileSync(filePath, 'utf8');
-  const lines = raw.split('\n');
-
+function permanentParser(hash, stat) {
+  const refs = Object.create(null);
   let sessionId = hash;
   let title = '';
   let createdAt = stat.birthtimeMs || stat.mtimeMs;
@@ -453,11 +454,11 @@ export function parseSessionFile(filePath, hash) {
   let cumToolResultChars = 0;
   let cumPriorReplyChars = 0;
 
-  const toolCounts = new Map();
-  const mcpCounts = new Map();
+  const baseToolCounts = new Map();
+  const baseMcpCounts = new Map();
   const usedSkills = new Set();
   const turns = new Set();
-  const steps = [];
+  const baseSteps = [];
   const declared = new Map();
   const anonymous = new Map();
   const executed = new Set();
@@ -466,436 +467,446 @@ export function parseSessionFile(filePath, hash) {
   const compactions = new Map();
   const bounds = new Map();
   let lastSchema;
-  let toolCallCount = 0;
-  let subAgentCalls = 0;
+  let baseToolCallCount = 0;
+  let baseSubAgentCalls = 0;
   let prevContextTokens = 0;
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.includes('"type":"assistant/chunk"')) continue;
-    let obj;
-    try {
-      obj = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-
-    const type = obj.type;
-    const t = Number(obj.time) || 0;
-    if (t > updatedAt) updatedAt = t;
-
-    if (type === 'session') {
-      if (obj.id) sessionId = String(obj.id);
-      if (Number(obj.createdAt) > 0) createdAt = Number(obj.createdAt);
-      if (obj.cwd) cwd = String(obj.cwd);
-      continue;
-    }
-
-    const data = obj.data && typeof obj.data === 'object' ? obj.data : {};
-
-    if (type === 'session/title') {
-      const nextTitle = String(data.title || obj.title || '').trim();
-      if (nextTitle) title = nextTitle;
-      continue;
-    }
-
-    if (type === 'skill/change') {
-      const list = Array.isArray(data.skills) ? data.skills : [];
-      for (const sk of list) {
-        const name = String(sk?.name || '').trim();
-        if (name) usedSkills.add(name);
+  function consume(lines) {
+    for (const {line, offset, length} of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.includes('"type":"assistant/chunk"')) continue;
+      let obj;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        continue;
       }
-      continue;
-    }
 
-    if (type === 'memory/session-preload') {
-      cumRuntimeMemoryChars += measureContentLength(data);
-      continue;
-    }
+      const type = obj.type;
+      const t = Number(obj.time) || 0;
+      if (t > updatedAt) updatedAt = t;
 
-    if (type === 'user/message') {
-      const len = measureContentLength(data.content);
-      const runtimeKind = String(data.runtime_kind || '');
-      const source = String(data.source || '');
-      if (runtimeKind === 'skill_catalog') {
-        cumSkillCatalogChars += len;
-      } else if (runtimeKind || source === 'runtime') {
-        cumRuntimeMemoryChars += len;
-      } else {
-        cumUserChars += len;
-        const preview = extractTextPreview(data.content);
-        if (preview) {
-          if (data.turn !== undefined && Number(data.turn) > 0) {
-            turnPrompts[Number(data.turn)] = preview;
-          } else {
-            pendingUserPrompts.push(preview);
+      if (type === 'session') {
+        if (obj.id) sessionId = String(obj.id);
+        if (Number(obj.createdAt) > 0) createdAt = Number(obj.createdAt);
+        if (obj.cwd) cwd = String(obj.cwd);
+        continue;
+      }
+
+      const data = obj.data && typeof obj.data === 'object' ? obj.data : {};
+
+      if (type === 'session/title') {
+        const nextTitle = String(data.title || obj.title || '').trim();
+        if (nextTitle) title = nextTitle;
+        continue;
+      }
+
+      if (type === 'skill/change') {
+        const list = Array.isArray(data.skills) ? data.skills : [];
+        for (const sk of list) {
+          const name = String(sk?.name || '').trim();
+          if (name) usedSkills.add(name);
+        }
+        continue;
+      }
+
+      if (type === 'memory/session-preload') {
+        cumRuntimeMemoryChars += measureContentLength(data);
+        continue;
+      }
+
+      if (type === 'user/message') {
+        const len = measureContentLength(data.content);
+        const runtimeKind = String(data.runtime_kind || '');
+        const source = String(data.source || '');
+        if (runtimeKind === 'skill_catalog') {
+          cumSkillCatalogChars += len;
+        } else if (runtimeKind || source === 'runtime') {
+          cumRuntimeMemoryChars += len;
+        } else {
+          cumUserChars += len;
+          const preview = extractTextPreview(data.content);
+          if (preview) {
+            if (data.turn !== undefined && Number(data.turn) > 0) {
+              turnPrompts[Number(data.turn)] = preview;
+              refs[Number(data.turn)] = [offset, length];
+            } else {
+              pendingUserPrompts.push([preview, [offset, length]]);
+            }
           }
         }
+        continue;
       }
-      continue;
-    }
 
-    if (type === 'turn/start') bounds.set(data.turn, { start: t });
-    if (type === 'turn/end' && bounds.has(data.turn)) bounds.get(data.turn).end = t;
-    if (type === 'compaction/start' || type === 'compaction/summary' || type === 'compaction/end') {
-      const key = data.turn + ':' + data.step;
-      const entry = compactions.get(key) || { turn: data.turn, step: data.step };
-      if (data.estimatedBefore != null) entry.before = Number(data.estimatedBefore);
-      if (data.estimatedAfter != null) entry.after = Number(data.estimatedAfter);
-      if (data.mode) entry.mode = String(data.mode);
-      if (data.error) entry.error = true;
-      if (type === 'compaction/end') entry.ended = true;
-      compactions.set(key, entry);
-      continue;
-    }
+      if (type === 'turn/start') bounds.set(data.turn, { start: t });
+      if (type === 'turn/end' && bounds.has(data.turn)) bounds.get(data.turn).end = t;
+      if (type === 'compaction/start' || type === 'compaction/summary' || type === 'compaction/end') {
+        const key = data.turn + ':' + data.step;
+        const entry = compactions.get(key) || { turn: data.turn, step: data.step };
+        if (data.estimatedBefore != null) entry.before = Number(data.estimatedBefore);
+        if (data.estimatedAfter != null) entry.after = Number(data.estimatedAfter);
+        if (data.mode) entry.mode = String(data.mode);
+        if (data.error) entry.error = true;
+        if (type === 'compaction/end') entry.ended = true;
+        compactions.set(key, entry);
+        continue;
+      }
 
-    if (type === 'tool/result') {
-      const msg = data.message && typeof data.message === 'object' ? data.message : {};
-      cumToolResultChars += measureContentLength(msg.content ?? data.result ?? '');
-      const cid = String(data.callId || data.tool_call_id || msg.tool_call_id || '');
-      const result = data.result || {};
-      const raw = result.rawOutput;
-      if (raw?.child_session_id && (msg.name === 'sub_agent' || pendingCalls.get(cid)?.toolName === 'sub_agent')) {
-        const id = String(raw.child_session_id);
-        children.set(id, {
-          id, turn: data.turn, calls: Number(raw.model_calls) || 0, tools: Number(raw.tool_calls) || 0,
-          tokens: Number(raw.usage?.total_tokens) || 0, reason: String(raw.stop_reason || ''),
+      if (type === 'tool/result') {
+        const msg = data.message && typeof data.message === 'object' ? data.message : {};
+        cumToolResultChars += measureContentLength(msg.content ?? data.result ?? '');
+        const cid = String(data.callId || data.tool_call_id || msg.tool_call_id || '');
+        const result = data.result || {};
+        const raw = result.rawOutput;
+        if (raw?.child_session_id && (msg.name === 'sub_agent' || pendingCalls.get(cid)?.toolName === 'sub_agent')) {
+          const id = String(raw.child_session_id);
+          children.set(id, {
+            id, turn: data.turn, calls: Number(raw.model_calls) || 0, tools: Number(raw.tool_calls) || 0,
+            tokens: Number(raw.usage?.total_tokens) || 0, reason: String(raw.stop_reason || ''),
+          });
+        }
+        if (cid && !completed.has(cid)) {
+          completed.add(cid);
+          const req = pendingCalls.get(cid);
+          const toolName = String(req?.toolName || msg.name || data.name || data.tool_name || '');
+          const toolId = req?.toolId ?? result.tool_id ?? data.tool_id ?? null;
+          const serverName = req?.serverName ?? result.server_name ?? data.server_name ?? null;
+          const isMcp = Boolean(
+            req?.isMcp || serverName || (typeof toolId === 'string' && toolId.startsWith('mcp:')),
+          );
+          permToolCalls.push({
+            id: cid,
+            turnId: '',
+            turn: data.turn,
+            step: req?.step ?? Number(data.step || 0),
+            timestampMs: req?.timestampMs || t,
+            toolName,
+            toolId,
+            serverName,
+            isMcp,
+            parallel: false,
+            durationMs: req?.timestampMs && t >= req.timestampMs ? t - req.timestampMs : 0,
+            success: result.success !== false && data.success !== false && !result.error && !data.error && !data.is_error,
+            error: result.error || data.error ? '工具未成功' : null,
+            policy: result.policyDecision?.type || '',
+            outputChars: measureContentLength(msg.content ?? data.result ?? ''),
+          });
+          pendingCalls.delete(cid);
+        }
+        continue;
+      }
+
+      const turn = data.turn;
+      const step = data.step;
+      if (turn !== undefined) turns.add(turn);
+      const key = turn !== undefined && step !== undefined ? `${turn}:${step}` : '';
+
+      if (type === 'turn/start' && turn !== undefined) {
+        const turnNum = Number(turn);
+        turns.add(turnNum);
+        if (!turnPrompts[turnNum] && pendingUserPrompts.length > 0) {
+          [turnPrompts[turnNum], refs[turnNum]] = pendingUserPrompts.shift();
+        }
+      } else if (type === 'step/start' && key) {
+        if (t) stepStarts.set(key, t);
+      } else if (type === 'step/end' && key) {
+        if (t) stepEnds.set(key, t);
+      } else if (type === 'request/header' && key) {
+        const header = data.header && typeof data.header === 'object' ? data.header : {};
+        const cfg = header.config && typeof header.config === 'object' ? header.config : {};
+        const systemChars = typeof header.system === 'string' ? header.system.length : 0;
+        const toolsList = Array.isArray(header.tools) ? header.tools : [];
+        let systemToolSchemaChars = 0;
+        let mcpToolSchemaChars = 0;
+        let mcpToolSchemaCount = 0;
+        let systemToolSchemaCount = 0;
+        for (const toolDef of toolsList) {
+          const name = String(toolDef?.name || toolDef?.function?.name || '');
+          let size = 0;
+          try {
+            size = JSON.stringify(toolDef).length;
+          } catch {
+            size = 0;
+          }
+          if (name.startsWith('mcp__')) {
+            mcpToolSchemaChars += size;
+            mcpToolSchemaCount += 1;
+          } else {
+            systemToolSchemaChars += size;
+            systemToolSchemaCount += 1;
+          }
+        }
+        stepHeaders.set(key, {
+          provider: String(cfg.provider || ''),
+          model: String(cfg.model || ''),
+          systemChars,
+          systemToolSchemaChars,
+          mcpToolSchemaChars,
+          toolSchemaCount: toolsList.length,
+          systemToolSchemaCount,
+          mcpToolSchemaCount,
         });
-      }
-      if (cid && !completed.has(cid)) {
-        completed.add(cid);
-        const req = pendingCalls.get(cid);
-        const toolName = String(req?.toolName || msg.name || data.name || data.tool_name || '');
-        const toolId = req?.toolId ?? result.tool_id ?? data.tool_id ?? null;
-        const serverName = req?.serverName ?? result.server_name ?? data.server_name ?? null;
+      } else if (type === 'request/context' && key) {
+        const ic = data.imageContext || {};
+        const rs = ic.requestSize || {};
+        const bodyBytes = Number(rs.body_bytes || 0);
+        const budgetBytes = Number(rs.budget_bytes || rs.max_body_bytes || 0);
+        const evictedCount = Array.isArray(ic.evicted) ? ic.evicted.length : 0;
+        evictedTotal += evictedCount;
+        if (bodyBytes > 0 || budgetBytes > 0 || evictedTotal > 0) {
+          latestRequestBudget = {
+            bodyBytes,
+            budgetBytes,
+            bodyUsagePct: budgetBytes > 0 ? Number(((bodyBytes / budgetBytes) * 100).toFixed(1)) : 0,
+            imageCount: Number(rs.image_count || 0),
+            evictedTotal, evictedCount, memoryChars: Number(data.autoMemoryContext?.chars) || 0,
+          };
+        }
+        stepContexts.set(key, {
+          budget: bodyBytes || budgetBytes || evictedCount ? latestRequestBudget : null,
+          time: t,
+          provider: String(data.provider || ''),
+          model: String(data.model || ''),
+          tokenLimit: Number(data.tokenLimit) || 0,
+        });
+      } else if (type === 'tool/call') {
+        const toolName = String(data.name || data.tool || data.toolName || '').trim();
+        const cid = String(data.callId || data.tool_call_id || '');
+        if (cid && executed.has(cid)) continue;
+        if (cid) executed.add(cid);
+        baseToolCallCount += 1;
+        const toolId = data.tool_id || null;
+        const serverName = data.server_name || null;
         const isMcp = Boolean(
-          req?.isMcp || serverName || (typeof toolId === 'string' && toolId.startsWith('mcp:')),
+          serverName || (typeof toolId === 'string' && toolId.startsWith('mcp:')) || toolName.startsWith('mcp__'),
         );
-        permToolCalls.push({
-          id: cid,
-          turnId: '',
-          turn: data.turn,
-          step: req?.step ?? Number(data.step || 0),
-          timestampMs: req?.timestampMs || t,
-          toolName,
-          toolId,
-          serverName,
-          isMcp,
-          parallel: false,
-          durationMs: req?.timestampMs && t >= req.timestampMs ? t - req.timestampMs : 0,
-          success: result.success !== false && data.success !== false && !result.error && !data.error && !data.is_error,
-          error: result.error || data.error ? '工具未成功' : null,
-          policy: result.policyDecision?.type || '',
-          outputChars: measureContentLength(msg.content ?? data.result ?? ''),
+        if (cid) {
+          pendingCalls.set(cid, {
+            step: Number(step || 0),
+            timestampMs: t,
+            toolName,
+            toolId,
+            serverName,
+            isMcp,
+          });
+        }
+        if (toolName && key) {
+          const list = stepTools.get(key) || [];
+          list.push(toolName);
+          stepTools.set(key, list);
+          if (toolName === 'sub_agent') baseSubAgentCalls += 1;
+          if (toolName.startsWith('mcp__')) {
+            incrementCount(baseMcpCounts, toolName, 1);
+          } else {
+            incrementCount(baseToolCounts, toolName, 1);
+          }
+        }
+      } else if (type === 'assistant/message') {
+        const msg = data.message && typeof data.message === 'object' ? data.message : {};
+        const ctx = data.contextUsage && typeof data.contextUsage === 'object' ? data.contextUsage : {};
+        const hdr = key ? stepHeaders.get(key) : undefined;
+        const reqCtx = key ? stepContexts.get(key) : undefined;
+
+        const turnNum = Number(turn) || 0;
+        if (turnNum > 0 && !turnPrompts[turnNum] && pendingUserPrompts.length > 0) {
+          [turnPrompts[turnNum], refs[turnNum]] = pendingUserPrompts.shift();
+        }
+
+        const model = reqCtx?.model || hdr?.model || 'unknown';
+        const provider = reqCtx?.provider || hdr?.provider || '';
+        const tokenLimit = reqCtx?.tokenLimit || 0;
+
+        const {
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          cachedTokens,
+          cacheReported,
+          reasoningTokens,
+        } = extractUsageNumbers(msg.usage || {});
+
+        const contextTokens = Number(ctx.contextTokens ?? (promptTokens + completionTokens)) || 0;
+        const contextDelta =
+          prevContextTokens > 0 ? contextTokens - prevContextTokens : contextTokens;
+        prevContextTokens = contextTokens;
+
+        const inputTokens = Number(ctx.inputTokens ?? promptTokens) || 0;
+        const outputTokens = Number(ctx.outputTokens ?? completionTokens) || 0;
+        const contextPct =
+          tokenLimit > 0 && contextTokens > 0
+            ? Number(Math.min(100, (contextTokens / tokenLimit) * 100).toFixed(1))
+            : 0;
+
+        const reqTime = reqCtx?.time || (key ? stepStarts.get(key) : 0) || 0;
+        const msgTime = t || (key ? stepEnds.get(key) : 0) || 0;
+        const durationMs = reqTime > 0 && msgTime > reqTime ? msgTime - reqTime : 0;
+        const tokPerSec =
+          durationMs > 0 && completionTokens > 0
+            ? Number((completionTokens / (durationMs / 1000)).toFixed(1))
+            : 0;
+
+        const msgTools = Array.isArray(msg.tool_calls)
+          ? msg.tool_calls.map((tc) => tc?.function?.name || tc?.name || '').filter(Boolean)
+          : [];
+        const calledTools = msgTools.length ? msgTools : key ? stepTools.get(key) || [] : [];
+        for (const tc of Array.isArray(msg.tool_calls) ? msg.tool_calls : []) {
+          const name = tc?.function?.name || tc?.name;
+          if (!name) continue;
+          if (tc.id) declared.set(String(tc.id), name);
+          else {
+            const names = anonymous.get(key) || [];
+            names.push(name);
+            anonymous.set(key, names);
+          }
+        }
+
+        const mcpTools = calledTools.filter((n) => n.startsWith('mcp__'));
+
+        const thinkingChars = typeof msg.thinking === 'string' ? msg.thinking.length : 0;
+        const replyChars = typeof msg.content === 'string' ? msg.content.length : 0;
+        const systemChars = hdr?.systemChars || 0;
+        const systemToolSchemaChars = hdr?.systemToolSchemaChars || 0;
+        const mcpToolSchemaChars = hdr?.mcpToolSchemaChars || 0;
+        const ctxToolCount = ctx.tools && typeof ctx.tools === 'object' ? Object.keys(ctx.tools).length : 0;
+        const toolSchemaCount = hdr?.toolSchemaCount || ctxToolCount;
+
+        const stepCacheHitPct = calcCacheHitPct(cachedTokens, promptTokens, cacheReported);
+
+        const schema = ctx.tools ? sha256Hex(JSON.stringify(ctx.tools)) : null;
+        const schemaChanged = Boolean(schema && lastSchema && lastSchema !== schema);
+        lastSchema = schema;
+        baseSteps.push({
+          schemaChanged, budget: reqCtx?.budget,
+          turn: turnNum,
+          step: Number(step) || baseSteps.length + 1,
+          modelRound: Number(data.modelRound) || 1,
+          timestamp: msgTime || createdAt,
+          provider,
+          model,
+          tokenLimit,
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          cachedTokens,
+          cacheReported,
+          cacheHitPct: stepCacheHitPct,
+          reasoningTokens,
+          contextTokens,
+          contextDelta,
+          isCompaction: false,
+          inputTokens,
+          outputTokens,
+          contextPct,
+          ttfbMs: null,
+          durationMs,
+          tokPerSec,
+          overallTokPerSec: tokPerSec,
+          callKind: 'main',
+          callKindLabel: calledTools.length ? '主调用·工具' : '主回复',
+          finishReason: calledTools.length ? 'tool_calls' : 'stop',
+          isError: false,
+          tools: calledTools,
+          mcpTools,
+          promptPreview: turnPrompts[turnNum] || '',
+          systemTokensEst: approxTokensFromChars(systemChars),
+          systemToolsTokensEst: approxTokensFromChars(systemToolSchemaChars),
+          mcpToolsTokensEst: approxTokensFromChars(mcpToolSchemaChars),
+          skillCatalogTokensEst: approxTokensFromChars(cumSkillCatalogChars),
+          userMsgTokensEst: approxTokensFromChars(cumUserChars),
+          toolResultTokensEst: approxTokensFromChars(cumToolResultChars),
+          runtimeMemoryTokensEst: approxTokensFromChars(cumRuntimeMemoryChars),
+          priorReplyTokensEst: approxTokensFromChars(cumPriorReplyChars),
+          toolSchemaCount,
+          thinkingChars,
+          replyChars,
+          historyTurns: Array.isArray(ctx.history) ? ctx.history.length : 0,
         });
-        pendingCalls.delete(cid);
+
+        cumPriorReplyChars += replyChars + thinkingChars;
       }
-      continue;
-    }
-
-    const turn = data.turn;
-    const step = data.step;
-    if (turn !== undefined) turns.add(turn);
-    const key = turn !== undefined && step !== undefined ? `${turn}:${step}` : '';
-
-    if (type === 'turn/start' && turn !== undefined) {
-      const turnNum = Number(turn);
-      turns.add(turnNum);
-      if (!turnPrompts[turnNum] && pendingUserPrompts.length > 0) {
-        turnPrompts[turnNum] = pendingUserPrompts.shift();
-      }
-    } else if (type === 'step/start' && key) {
-      if (t) stepStarts.set(key, t);
-    } else if (type === 'step/end' && key) {
-      if (t) stepEnds.set(key, t);
-    } else if (type === 'request/header' && key) {
-      const header = data.header && typeof data.header === 'object' ? data.header : {};
-      const cfg = header.config && typeof header.config === 'object' ? header.config : {};
-      const systemChars = typeof header.system === 'string' ? header.system.length : 0;
-      const toolsList = Array.isArray(header.tools) ? header.tools : [];
-      let systemToolSchemaChars = 0;
-      let mcpToolSchemaChars = 0;
-      let mcpToolSchemaCount = 0;
-      let systemToolSchemaCount = 0;
-      for (const toolDef of toolsList) {
-        const name = String(toolDef?.name || toolDef?.function?.name || '');
-        let size = 0;
-        try {
-          size = JSON.stringify(toolDef).length;
-        } catch {
-          size = 0;
-        }
-        if (name.startsWith('mcp__')) {
-          mcpToolSchemaChars += size;
-          mcpToolSchemaCount += 1;
-        } else {
-          systemToolSchemaChars += size;
-          systemToolSchemaCount += 1;
-        }
-      }
-      stepHeaders.set(key, {
-        provider: String(cfg.provider || ''),
-        model: String(cfg.model || ''),
-        systemChars,
-        systemToolSchemaChars,
-        mcpToolSchemaChars,
-        toolSchemaCount: toolsList.length,
-        systemToolSchemaCount,
-        mcpToolSchemaCount,
-      });
-    } else if (type === 'request/context' && key) {
-      const ic = data.imageContext || {};
-      const rs = ic.requestSize || {};
-      const bodyBytes = Number(rs.body_bytes || 0);
-      const budgetBytes = Number(rs.budget_bytes || rs.max_body_bytes || 0);
-      const evictedCount = Array.isArray(ic.evicted) ? ic.evicted.length : 0;
-      evictedTotal += evictedCount;
-      if (bodyBytes > 0 || budgetBytes > 0 || evictedTotal > 0) {
-        latestRequestBudget = {
-          bodyBytes,
-          budgetBytes,
-          bodyUsagePct: budgetBytes > 0 ? Number(((bodyBytes / budgetBytes) * 100).toFixed(1)) : 0,
-          imageCount: Number(rs.image_count || 0),
-          evictedTotal, evictedCount, memoryChars: Number(data.autoMemoryContext?.chars) || 0,
-        };
-      }
-      stepContexts.set(key, {
-        budget: bodyBytes || budgetBytes || evictedCount ? latestRequestBudget : null,
-        time: t,
-        provider: String(data.provider || ''),
-        model: String(data.model || ''),
-        tokenLimit: Number(data.tokenLimit) || 0,
-      });
-    } else if (type === 'tool/call') {
-      const toolName = String(data.name || data.tool || data.toolName || '').trim();
-      const cid = String(data.callId || data.tool_call_id || '');
-      if (cid && executed.has(cid)) continue;
-      if (cid) executed.add(cid);
-      toolCallCount += 1;
-      const toolId = data.tool_id || null;
-      const serverName = data.server_name || null;
-      const isMcp = Boolean(
-        serverName || (typeof toolId === 'string' && toolId.startsWith('mcp:')) || toolName.startsWith('mcp__'),
-      );
-      if (cid) {
-        pendingCalls.set(cid, {
-          step: Number(step || 0),
-          timestampMs: t,
-          toolName,
-          toolId,
-          serverName,
-          isMcp,
-        });
-      }
-      if (toolName && key) {
-        const list = stepTools.get(key) || [];
-        list.push(toolName);
-        stepTools.set(key, list);
-        if (toolName === 'sub_agent') subAgentCalls += 1;
-        if (toolName.startsWith('mcp__')) {
-          incrementCount(mcpCounts, toolName, 1);
-        } else {
-          incrementCount(toolCounts, toolName, 1);
-        }
-      }
-    } else if (type === 'assistant/message') {
-      const msg = data.message && typeof data.message === 'object' ? data.message : {};
-      const ctx = data.contextUsage && typeof data.contextUsage === 'object' ? data.contextUsage : {};
-      const hdr = key ? stepHeaders.get(key) : undefined;
-      const reqCtx = key ? stepContexts.get(key) : undefined;
-
-      const turnNum = Number(turn) || 0;
-      if (turnNum > 0 && !turnPrompts[turnNum] && pendingUserPrompts.length > 0) {
-        turnPrompts[turnNum] = pendingUserPrompts.shift();
-      }
-
-      const model = reqCtx?.model || hdr?.model || 'unknown';
-      const provider = reqCtx?.provider || hdr?.provider || '';
-      const tokenLimit = reqCtx?.tokenLimit || 0;
-
-      const {
-        promptTokens,
-        completionTokens,
-        totalTokens,
-        cachedTokens,
-        cacheReported,
-        reasoningTokens,
-      } = extractUsageNumbers(msg.usage || {});
-
-      const contextTokens = Number(ctx.contextTokens ?? (promptTokens + completionTokens)) || 0;
-      const contextDelta =
-        prevContextTokens > 0 ? contextTokens - prevContextTokens : contextTokens;
-      prevContextTokens = contextTokens;
-
-      const inputTokens = Number(ctx.inputTokens ?? promptTokens) || 0;
-      const outputTokens = Number(ctx.outputTokens ?? completionTokens) || 0;
-      const contextPct =
-        tokenLimit > 0 && contextTokens > 0
-          ? Number(Math.min(100, (contextTokens / tokenLimit) * 100).toFixed(1))
-          : 0;
-
-      const reqTime = reqCtx?.time || (key ? stepStarts.get(key) : 0) || 0;
-      const msgTime = t || (key ? stepEnds.get(key) : 0) || 0;
-      const durationMs = reqTime > 0 && msgTime > reqTime ? msgTime - reqTime : 0;
-      const tokPerSec =
-        durationMs > 0 && completionTokens > 0
-          ? Number((completionTokens / (durationMs / 1000)).toFixed(1))
-          : 0;
-
-      const msgTools = Array.isArray(msg.tool_calls)
-        ? msg.tool_calls.map((tc) => tc?.function?.name || tc?.name || '').filter(Boolean)
-        : [];
-      const calledTools = msgTools.length ? msgTools : key ? stepTools.get(key) || [] : [];
-      for (const tc of Array.isArray(msg.tool_calls) ? msg.tool_calls : []) {
-        const name = tc?.function?.name || tc?.name;
-        if (!name) continue;
-        if (tc.id) declared.set(String(tc.id), name);
-        else {
-          const names = anonymous.get(key) || [];
-          names.push(name);
-          anonymous.set(key, names);
-        }
-      }
-
-      const mcpTools = calledTools.filter((n) => n.startsWith('mcp__'));
-
-      const thinkingChars = typeof msg.thinking === 'string' ? msg.thinking.length : 0;
-      const replyChars = typeof msg.content === 'string' ? msg.content.length : 0;
-      const systemChars = hdr?.systemChars || 0;
-      const systemToolSchemaChars = hdr?.systemToolSchemaChars || 0;
-      const mcpToolSchemaChars = hdr?.mcpToolSchemaChars || 0;
-      const ctxToolCount = ctx.tools && typeof ctx.tools === 'object' ? Object.keys(ctx.tools).length : 0;
-      const toolSchemaCount = hdr?.toolSchemaCount || ctxToolCount;
-
-      const stepCacheHitPct = calcCacheHitPct(cachedTokens, promptTokens, cacheReported);
-
-      const schema = ctx.tools ? sha256Hex(JSON.stringify(ctx.tools)) : null;
-      const schemaChanged = Boolean(schema && lastSchema && lastSchema !== schema);
-      lastSchema = schema;
-      steps.push({
-        schemaChanged, budget: reqCtx?.budget,
-        turn: turnNum,
-        step: Number(step) || steps.length + 1,
-        modelRound: Number(data.modelRound) || 1,
-        timestamp: msgTime || createdAt,
-        provider,
-        model,
-        tokenLimit,
-        promptTokens,
-        completionTokens,
-        totalTokens,
-        cachedTokens,
-        cacheReported,
-        cacheHitPct: stepCacheHitPct,
-        reasoningTokens,
-        contextTokens,
-        contextDelta,
-        isCompaction: false,
-        inputTokens,
-        outputTokens,
-        contextPct,
-        ttfbMs: null,
-        durationMs,
-        tokPerSec,
-        overallTokPerSec: tokPerSec,
-        callKind: 'main',
-        callKindLabel: calledTools.length ? '主调用·工具' : '主回复',
-        finishReason: calledTools.length ? 'tool_calls' : 'stop',
-        isError: false,
-        tools: calledTools,
-        mcpTools,
-        promptPreview: turnPrompts[turnNum] || '',
-        systemTokensEst: approxTokensFromChars(systemChars),
-        systemToolsTokensEst: approxTokensFromChars(systemToolSchemaChars),
-        mcpToolsTokensEst: approxTokensFromChars(mcpToolSchemaChars),
-        skillCatalogTokensEst: approxTokensFromChars(cumSkillCatalogChars),
-        userMsgTokensEst: approxTokensFromChars(cumUserChars),
-        toolResultTokensEst: approxTokensFromChars(cumToolResultChars),
-        runtimeMemoryTokensEst: approxTokensFromChars(cumRuntimeMemoryChars),
-        priorReplyTokensEst: approxTokensFromChars(cumPriorReplyChars),
-        toolSchemaCount,
-        thinkingChars,
-        replyChars,
-        historyTurns: Array.isArray(ctx.history) ? ctx.history.length : 0,
-      });
-
-      cumPriorReplyChars += replyChars + thinkingChars;
     }
   }
 
-  // A declaration may precede its execution by several events.
-  function countFallback(name) {
-    toolCallCount++;
-    if (name === 'sub_agent') subAgentCalls++;
-    incrementCount(name.startsWith('mcp__') ? mcpCounts : toolCounts, name, 1);
-  }
-  for (const [id, name] of declared) {
-    if (!executed.has(id)) countFallback(name);
-  }
-  for (const [key, names] of anonymous) {
-    const remaining = [...(stepTools.get(key) || [])];
-    for (const name of names) {
-      const i = remaining.indexOf(name);
-      if (i < 0) countFallback(name);
-      else remaining.splice(i, 1);
+  function snapshot(current) {
+    let toolCallCount = baseToolCallCount;
+    let subAgentCalls = baseSubAgentCalls;
+    const toolCounts = new Map(baseToolCounts);
+    const mcpCounts = new Map(baseMcpCounts);
+    const steps = baseSteps.map(step => ({ ...step }));
+    // A declaration may precede its execution by several events.
+    function countFallback(name) {
+      toolCallCount++;
+      if (name === 'sub_agent') subAgentCalls++;
+      incrementCount(name.startsWith('mcp__') ? mcpCounts : toolCounts, name, 1);
     }
-  }
-  for (const step of steps) {
-    const span = bounds.get(step.turn);
-    if (span?.end > span?.start) step.turnDuration = span.end - span.start;
-    const mark = compactions.get(step.turn + ':' + step.step);
-    step.isCompaction = Boolean(mark?.ended || mark?.after != null);
-    step.tools = stepTools.get(step.turn + ':' + step.step) || step.tools;
-  }
-  const displayTitle = title || safeBaseName(cwd);
-  const rollups = buildSessionRollups(steps, turnPrompts, displayTitle);
+    for (const [id, name] of declared) {
+      if (!executed.has(id)) countFallback(name);
+    }
+    for (const [key, names] of anonymous) {
+      const remaining = [...(stepTools.get(key) || [])];
+      for (const name of names) {
+        const i = remaining.indexOf(name);
+        if (i < 0) countFallback(name);
+        else remaining.splice(i, 1);
+      }
+    }
+    for (const step of steps) {
+      const span = bounds.get(step.turn);
+      if (span?.end > span?.start) step.turnDuration = span.end - span.start;
+      const mark = compactions.get(step.turn + ':' + step.step);
+      step.isCompaction = Boolean(mark?.ended || mark?.after != null);
+      step.tools = [...(stepTools.get(step.turn + ':' + step.step) || step.tools)];
+    }
+    const displayTitle = title || safeBaseName(cwd);
+    const rollups = buildSessionRollups(steps, turnPrompts, displayTitle);
 
-  const summary = {
-    id: sessionId,
-    hash,
-    title: displayTitle,
-    cwd,
-    workspaceName: safeBaseName(cwd),
-    createdAt,
-    updatedAt,
-    turnCount: Math.max(turns.size, rollups.turnsList.length),
-    stepCount: steps.length,
-    toolCallCount,
-    subAgentCalls,
-    topTools: topCountList(toolCounts, 10),
-    topMcp: topCountList(mcpCounts, 8),
-    usedSkills: Array.from(usedSkills),
-    turnPrompts,
-    latestRequestBudget,
-    permToolCalls,
-    children: [...children.values()],
-    compactions: [...compactions.values()],
-    models: rollups.models,
-    activeModel: rollups.activeModel,
-    tokenLimit: rollups.tokenLimit,
-    contextTokens: rollups.contextTokens,
-    contextPct: rollups.contextPct,
-    lastTokPerSec: rollups.lastTokPerSec,
-    avgTokPerSec: rollups.avgTokPerSec,
-    lastTtfbMs: rollups.lastTtfbMs,
-    avgTtfbMs: rollups.avgTtfbMs,
-    lastDurationMs: rollups.lastDurationMs,
-    slowestStepMs: rollups.slowestStepMs,
-    promptTokens: rollups.promptTokens,
-    completionTokens: rollups.completionTokens,
-    totalTokens: rollups.totalTokens,
-    cachedTokens: rollups.cachedTokens,
-    reportedCachePromptTokens: rollups.reportedCachePromptTokens,
-    cacheReported: rollups.cacheReported,
-    cacheHitPct: rollups.cacheHitPct,
-    reasoningTokens: rollups.reasoningTokens,
-    steps,
-    turnsList: rollups.turnsList,
-    modelBreakdown: rollups.modelBreakdown,
-  };
-
-  parsedFileCache.set(filePath, { sig, summary });
-  return summary;
+    const summary = {
+      id: sessionId,
+      hash,
+      title: displayTitle,
+      cwd,
+      workspaceName: safeBaseName(cwd),
+      createdAt,
+      updatedAt: Math.max(updatedAt, current.mtimeMs),
+      turnCount: Math.max(turns.size, rollups.turnsList.length),
+      stepCount: steps.length,
+      toolCallCount,
+      subAgentCalls,
+      topTools: topCountList(toolCounts, 10),
+      topMcp: topCountList(mcpCounts, 8),
+      usedSkills: Array.from(usedSkills),
+      turnPrompts: { ...turnPrompts },
+      latestRequestBudget,
+      permToolCalls: permToolCalls.slice(),
+      children: [...children.values()],
+      compactions: [...compactions.values()].map(c => ({...c})),
+      models: rollups.models,
+      activeModel: rollups.activeModel,
+      tokenLimit: rollups.tokenLimit,
+      contextTokens: rollups.contextTokens,
+      contextPct: rollups.contextPct,
+      lastTokPerSec: rollups.lastTokPerSec,
+      avgTokPerSec: rollups.avgTokPerSec,
+      lastTtfbMs: rollups.lastTtfbMs,
+      avgTtfbMs: rollups.avgTtfbMs,
+      lastDurationMs: rollups.lastDurationMs,
+      slowestStepMs: rollups.slowestStepMs,
+      promptTokens: rollups.promptTokens,
+      completionTokens: rollups.completionTokens,
+      totalTokens: rollups.totalTokens,
+      cachedTokens: rollups.cachedTokens,
+      reportedCachePromptTokens: rollups.reportedCachePromptTokens,
+      cacheReported: rollups.cacheReported,
+      cacheHitPct: rollups.cacheHitPct,
+      reasoningTokens: rollups.reasoningTokens,
+      steps,
+      turnsList: rollups.turnsList,
+      modelBreakdown: rollups.modelBreakdown,
+    };
+    promptOffsets.set(summary, { ...refs });
+    return summary;
+  }
+  return { consume, snapshot };
 }
 
 function buildStepsFromTrace(trace, tokenLimitFallback = 0) {
@@ -1521,7 +1532,37 @@ function mergeTools(perm, trace) {
   return [...byId.values()].sort((a, b) => a.timestampMs - b.timestampMs);
 }
 
-function loadPermanentIndex(permDirs) {
+// Store structural data only. Do not duplicate rollups, raw messages or
+// prompt previews. The latter can be fetched from the referenced JSONL rows.
+const indexCache = new Map();
+function openIndex(file) {
+  if (file && indexCache.has(file)) return indexCache.get(file);
+  let index = { version: 1, files: {} };
+  if (!file) return index;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (parsed?.version === 1 && parsed.files && typeof parsed.files === 'object') index = parsed;
+  } catch { /* Missing or interrupted index: rebuild it from the source. */ }
+  return remember(indexCache, file, index, 2);
+}
+
+function compactSession(summary, sig) {
+  const { id, hash, title, cwd, workspaceName, createdAt, updatedAt, turnCount,
+    toolCallCount, subAgentCalls, topTools, topMcp, usedSkills, latestRequestBudget,
+    permToolCalls, children, compactions, tokenLimit } = summary;
+  return {
+    sig, refs: promptOffsets.get(summary),
+    summary: { id, hash, title, cwd, workspaceName, createdAt, updatedAt, turnCount,
+      toolCallCount, subAgentCalls, topTools, topMcp, usedSkills, latestRequestBudget,
+      permToolCalls, children, compactions, tokenLimit,
+      steps: summary.steps.map(({promptPreview, ...step}) => step) },
+  };
+}
+
+function loadPermanentIndex(permDirs, file) {
+  const index = openIndex(file);
+  const current = {};
+  let changed = false;
   const byKey = new Map();
   const list = [];
 
@@ -1537,7 +1578,22 @@ function loadPermanentIndex(permDirs) {
       const sessionFile = path.join(sessionsDir, entry.name, 'session.jsonl');
       if (!fs.existsSync(sessionFile)) continue;
       try {
-        const parsed = parseSessionFile(sessionFile, entry.name);
+        const sig = fileSignature(sessionFile);
+        const prior = index.files[sessionFile];
+        let parsed;
+        if (prior?.sig === sig && prior.summary?.hash === entry.name &&
+            Array.isArray(prior.summary.steps) && Array.isArray(prior.summary.permToolCalls)) {
+          current[sessionFile] = prior;
+          parsed = parsedFileCache.get(sessionFile);
+          if (parsed?.sig === sig) parsed = parsed.summary;
+          else {
+            parsed = {...prior.summary, turnPrompts: {}, previewFile: sessionFile, previewRefs: prior.refs};
+          }
+        } else {
+          parsed = parseSessionFile(sessionFile, entry.name);
+          if (file) current[sessionFile] = compactSession(parsed, sig);
+          changed = true;
+        }
         list.push(parsed);
         if (parsed.id && !byKey.has(parsed.id)) byKey.set(parsed.id, parsed);
         if (parsed.hash && !byKey.has(parsed.hash)) byKey.set(parsed.hash, parsed);
@@ -1551,6 +1607,10 @@ function loadPermanentIndex(permDirs) {
     }
   }
 
+  if (file && (changed || Object.keys(index.files).length !== list.length)) {
+    index.files = current;
+    saveIndex(file, index);
+  }
   return {
     list,
     find(...candidates) {
@@ -1563,6 +1623,19 @@ function loadPermanentIndex(permDirs) {
       return null;
     },
   };
+}
+
+function withPreviews(session) {
+  const src = session.previewSource;
+  if (!src || !src.previewRefs) return session;
+  try {
+    const prompts = readPreviews(src.previewFile, src.previewRefs, d => extractTextPreview(d.content));
+    const steps = session.steps.map(step => prompts[step.turn]
+      ? { ...step, promptPreview: prompts[step.turn] } : step);
+    const turnPrompts = { ...session.turnPrompts, ...prompts };
+    const { turnsList } = buildSessionRollups(steps, turnPrompts, session.title);
+    return { ...session, steps, turnPrompts, turnsList };
+  } catch { return session; }
 }
 
 // Selection and billing must agree on the owner of each alias. Never attribute
@@ -1580,25 +1653,44 @@ function sessionIdResolver(sessions) {
   return id => owners.get(id) || id;
 }
 
-/**
- * Scan all 6 local telemetry sources and build a unified snapshot.
- */
-export function buildDashboardSnapshot({
-  search = '',
-  includeAnalytics = true,
-  range = '7d',
-  sessionId = '',
-  liveTurns = undefined,
-  sessionPoints = undefined,
-  boxAgentHome = '',
-  raccoonRoot = '',
-  dataDir = '',
-  nowMs = Date.now(),
-} = {}) {
-  const validRange = ['today', '7d', '30d', 'all'].includes(range) ? range : '7d';
-  const roots = resolveTelemetryRoots({ boxAgentHome, raccoonRoot, dataDir });
-  const chatDb = readLocalChatDb(roots.chatDbPath);
-  const permIndex = loadPermanentIndex(roots.permSessionsDirs);
+// Scan metadata on each request, never rely on directory mtimes for appends.
+function directoryStamp(dir, kind) {
+  if (!dir) return [];
+  try {
+    const rows = [];
+    for (const entry of fs.readdirSync(dir, {withFileTypes:true})) {
+      if (kind === 'session' ? !entry.isDirectory() : !entry.name.endsWith(kind)) continue;
+      const file = kind === 'session' ? path.join(dir, entry.name, 'session.jsonl') : path.join(dir, entry.name);
+      rows.push(entry.name, fileSignature(file));
+    }
+    return rows;
+  } catch { return null; }
+}
+
+let lastBase;
+function sourceStamp(roots) {
+  return sha256Hex(JSON.stringify([
+    roots, roots.permSessionsDirs.map(dir => directoryStamp(dir,'session')),
+    roots.traceDirs.map(dir => directoryStamp(dir,'.jsonl')),
+    ...[roots.chatDbPath,roots.memoryDbPath].flatMap(file =>
+      [fileSignature(file),file && fileSignature(file+'-wal')]),
+    fileSignature(roots.modelBindingPath), fileSignature(roots.boxAgentLogPath),
+    roots.traceArchivePath && fileSignature(path.join(path.dirname(roots.traceArchivePath),'trace-archive.json')),
+  ]));
+}
+
+function sourceBase(roots, nowMs, stamp, archive) {
+  if (lastBase?.stamp === stamp && lastBase.archive === archive) return lastBase;
+  const base = fuseSessions(roots, nowMs);
+  if (base.chatDb.error) return base;
+  // Importing traces can itself publish a new archive.
+  lastBase = {...base, stamp, archive:fileSignature(roots.traceArchivePath)};
+  return lastBase;
+}
+
+function fuseSessions(roots, nowMs) {
+  const chatDb = readLocalChatDb(roots.chatDbPath, roots.chatIndexPath);
+  const permIndex = loadPermanentIndex(roots.permSessionsDirs, roots.permanentIndexPath);
   const profileIds = new Set([
     ...chatDb.sessions.flatMap(s => [s.id, s.acpSessionId, s.runtimeSessionId]),
     ...permIndex.list.map(s => s.id),
@@ -1715,6 +1807,7 @@ export function buildDashboardSnapshot({
 
     sessions.push({
       id: sqlSess.id,
+      previewSource: perm?.previewFile ? perm : null,
       aliases: [perm?.id, sqlSess.runtimeSessionId].filter(Boolean),
       activity: sqlSess.activity,
       children: perm?.children, compactions: perm?.compactions, turnEnds: trace?.turnEnds,
@@ -1811,6 +1904,7 @@ export function buildDashboardSnapshot({
 
     sessions.push({
       id: perm.id,
+      previewSource: perm.previewFile ? perm : null,
       children: perm.children, compactions: perm.compactions, turnEnds: trace?.turnEnds,
       acpSessionId: trace?.meta?.acpSessionId || perm.id,
       hash: perm.hash,
@@ -1870,53 +1964,244 @@ export function buildDashboardSnapshot({
 
   sessions.sort((a, b) => b.updatedAt - a.updatedAt);
 
+  return { sessions, resolveId: sessionIdResolver(sessions), chatDb, permIndex,
+    traceCatalog, logData, envData, snapshots: new Map(), badgeRanges: new Map(), expiries: new Map() };
+}
+
+// Time itself can change the result even without a write: local midnight,
+// future timestamps, stale logs and events leaving a rolling window.
+function validUntil(base, range, now) {
+  const cached = base.expiries.get(range);
+  if (cached && cached.from <= now && cached.expiry > now) return cached.expiry;
+  const midnight = new Date(now);
+  midnight.setHours(24,0,0,0);
+  let expiry = midnight.getTime();
+  const span = now - resolveRangeStartMs(range, now);
+  const rolling = range === '7d' || range === '30d';
+  function visit(t) {
+    if (t > now) expiry = Math.min(expiry,t);
+    else if (rolling && t + span >= now) expiry = Math.min(expiry,t + span + 1);
+  }
+  for (const session of base.sessions) {
+    for (const s of session.steps) visit(s.timestamp);
+    for (const c of session.traceCalls) visit(c.timestamp);
+    for (const t of session.toolCalls) visit(t.timestampMs);
+    for (const skill of session.activity?.skills || []) visit(skill.timestamp);
+    for (const file of session.activity?.files || []) for (const rev of file) visit(rev.timestamp);
+  }
+  const staleAt = base.logData.lastEventMs + 86400001;
+  if (staleAt > now) expiry = Math.min(expiry, staleAt);
+  base.expiries.set(range, {from: now, expiry});
+  return expiry;
+}
+
+/**
+ * Scan all 6 local telemetry sources and build a unified snapshot.
+ */
+export function buildDashboardSnapshot({
+  search = '',
+  includeAnalytics = true,
+  pillOnly = false,
+  range = '7d',
+  sessionId = '',
+  liveTurns = undefined,
+  sessionPoints = undefined,
+  boxAgentHome = '',
+  raccoonRoot = '',
+  dataDir = '',
+  nowMs = Date.now(),
+} = {}) {
+  const validRange = ['today', '7d', '30d', 'all'].includes(range) ? range : '7d';
+  const roots = resolveTelemetryRoots({ boxAgentHome, raccoonRoot, dataDir });
   const requestedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
-  const resolveId = sessionIdResolver(sessions);
-  const selectedId = resolveId(requestedSessionId);
-  const hostExactPoints = selectedId && Number.isFinite(sessionPoints) && sessionPoints >= 0
-    ? { sessionId: selectedId, points: sessionPoints }
-    : null;
+  const stamp = sourceStamp(roots);
+  const archive = fileSignature(roots.traceArchivePath);
+  const ledger = fileSignature(roots.pointsLedgerPath);
+  const points = requestedSessionId && Number.isFinite(sessionPoints) && sessionPoints >= 0
+    ? sessionPoints : null;
+  const key = sha256Hex(JSON.stringify([validRange, requestedSessionId, points, liveTurns,
+    pillOnly, includeAnalytics, search, directoryStamp(roots.leveldbDir,'.log'), fileSignature(roots.leveldbDir)]));
+  // A badge may be the only request after restarting the stdio process.
+  // Validate every source and host input before loading the much larger indexes.
+  const badgeFile = pillOnly && roots.badgeIndexPath;
+  if (badgeFile && !lastBase) {
+    const hit = readLastBadge(badgeFile, {key, stamp, archive, ledger}, nowMs);
+    if (hit) return hit;
+  }
+  const base = sourceBase(roots, nowMs, stamp, archive);
+  const cached = base.snapshots.get(key);
+  if (cached && cached.ledger === ledger && cached.result.generatedAt <= nowMs && nowMs < cached.expiry)
+    return {...cached.result, generatedAt: nowMs};
+
+  const selectedId = base.resolveId(requestedSessionId);
+  const hostExactPoints = points === null ? null : {sessionId:selectedId, points};
+  const result = collectSnapshot(base, {roots, validRange, requestedSessionId, selectedId,
+    hostExactPoints, liveTurns, pillOnly, includeAnalytics, search, nowMs});
+  if (!pillOnly) result.revision = sha256Hex(JSON.stringify([search, {...result, generatedAt: undefined}])).slice(0,24);
+  const entry = {result, ledger:fileSignature(roots.pointsLedgerPath), expiry:validUntil(base,validRange,nowMs)};
+  remember(base.snapshots, key, entry, 6);
+  if (badgeFile && base.stamp && result.selectedSession) {
+    // Never persist liveTurns, step objects, messages or the full app response.
+    saveIndex(badgeFile, {version:1, stamp, archive:base.archive, key, ...entry});
+  }
+  return result;
+}
+
+let lastBadge;
+function readLastBadge(file, expected, now) {
+  try {
+    if (lastBadge?.file !== file) lastBadge = {file, value:JSON.parse(fs.readFileSync(file,'utf8'))};
+    const entry = lastBadge.value;
+    if (entry?.version !== 1 || !entry.result?.overview ||
+        !Array.isArray(entry.result.contextBreakdown?.segments) ||
+        !(entry.result.generatedAt <= now && now < entry.expiry)) return;
+    if (Object.entries(expected).every(([k,v]) => entry[k] === v))
+      return {...entry.result, generatedAt:now};
+  } catch { /* A missing or invalid badge is a cache miss. */ }
+}
+
+// The badge has exactly two historical comparisons. Cache the contribution
+// from other sessions so a live turn never rebuilds their rankings or charts.
+function badgeRange(base, index, selected, range, now) {
+  const start = resolveRangeStartMs(range, now);
+  function add(out, session) {
+    for (const step of session.steps) {
+      if (step.timestamp < start || step.timestamp > now) continue;
+      out.cached += step.cachedTokens;
+      if (step.cacheReported) {
+        out.reported = true;
+        out.prompt += step.promptTokens;
+      }
+      const ms = generationMs(step);
+      if (ms > 0 && step.completionTokens > 0) {
+        out.ms += ms;
+        out.tokens += step.completionTokens;
+      }
+    }
+  }
+  const key = range + ':' + index;
+  let prior = base.badgeRanges.get(key);
+  if (!prior || now < prior.from || now >= prior.expiry) {
+    prior = {from: now, expiry: validUntil(base, range, now),
+      ms:0, tokens:0, cached:0, prompt:0, reported:false};
+    base.sessions.forEach((session, i) => { if (i !== index) add(prior, session); });
+    remember(base.badgeRanges, key, prior, 8);
+  }
+  const totals = {...prior};
+  if (selected && base.sessions[index]) add(totals, selected);
+  return {
+    rangeAvgTokPerSec: totals.ms ? Number((totals.tokens / (totals.ms / 1000)).toFixed(1)) : 0,
+    cacheHitPct: calcCacheHitPct(totals.cached, totals.prompt, totals.reported),
+  };
+}
+
+function generationMs(step) {
+  return typeof step.ttfbMs === 'number' && step.ttfbMs > 0 && step.durationMs > step.ttfbMs
+    ? step.durationMs - step.ttfbMs : step.durationMs;
+}
+
+function collectSnapshot(base, {roots, validRange, requestedSessionId, selectedId,
+  hostExactPoints, liveTurns, pillOnly, includeAnalytics, search, nowMs}) {
+  const { chatDb, permIndex, traceCatalog, logData, envData, resolveId } = base;
   const lsPoints = readLocalStoragePoints(roots.leveldbDir, roots.pointsLedgerPath, hostExactPoints, resolveId);
-  for (const session of sessions) {
-    session.pointsExact = Object.hasOwn(lsPoints.exactBySession, session.id);
-    session.points = lsPoints.pointsBySession[session.id] ?? 0;
+  const sessions = base.sessions.slice();
+  const index = requestedSessionId ? sessions.findIndex(s => s.id === selectedId)
+    : Math.max(0,sessions.findIndex(s => s.stepCount > 0 || s.traceCalls.length > 0));
+  const attach = session => ({
+    ...session,
+    pointsExact: Object.hasOwn(lsPoints.exactBySession, session.id),
+    points: lsPoints.pointsBySession[session.id] ?? 0,
+  });
+  if (!pillOnly) {
+    for (let i = 0; i < sessions.length; i++) {
+      const needPreview = i === index || search;
+      sessions[i] = attach(needPreview ? withPreviews(sessions[i]) : sessions[i]);
+    }
   }
   let chosen = null;
-
-  if (requestedSessionId) {
-    const chosenIdx = sessions.findIndex(s => s.id === selectedId);
-    if (chosenIdx >= 0) {
-      if (Array.isArray(liveTurns) && liveTurns.length > 0) {
-        sessions[chosenIdx] = reconcileSessionWithLiveTurns(sessions[chosenIdx], liveTurns);
-      }
-      chosen = sessions[chosenIdx];
-    } else {
-      chosen = buildEphemeralSessionFromLiveTurns(
-        requestedSessionId,
-        liveTurns,
-        lsPoints,
-        envData,
-        nowMs,
-      );
-    }
-  } else {
-    let chosenIdx = sessions.findIndex((s) => s.stepCount > 0 || s.traceCalls.length > 0);
-    if (chosenIdx < 0 && sessions.length > 0) {
-      chosenIdx = 0;
-    }
-    if (chosenIdx >= 0) {
-      if (Array.isArray(liveTurns) && liveTurns.length > 0) {
-        sessions[chosenIdx] = reconcileSessionWithLiveTurns(sessions[chosenIdx], liveTurns);
-      }
-      chosen = sessions[chosenIdx];
-    }
+  if (sessions[index]) {
+    const selected = pillOnly ? attach(sessions[index]) : sessions[index];
+    chosen = reconcileSessionWithLiveTurns(selected, liveTurns);
+    sessions[index] = chosen;
+  } else if (requestedSessionId) {
+    chosen = buildEphemeralSessionFromLiveTurns(requestedSessionId, liveTurns, lsPoints, envData, nowMs);
   }
-
-  if (chosen) {
+  if (chosen && !pillOnly) {
+    // Decoration mutates turns; never let one request contaminate the shared base.
+    chosen = {...chosen, turnsList: chosen.turnsList.map(t => ({...t, steps:t.steps.map(s => ({...s}))}))};
     decorateTurns(chosen);
     allocateSessionPoints(chosen);
   }
   const insights = chosen ? sessionInsights(chosen) : null;
+  const lastStep = chosen && chosen.steps.length ? chosen.steps[chosen.steps.length - 1] : null;
+  const contextBreakdown = chosen
+    ? buildContextBreakdown(
+        lastStep,
+        chosen.latestMainTraceCall,
+        chosen.fingerprint,
+        chosen.traceMeta,
+        chosen.tokenLimit,
+      )
+    : buildContextBreakdown(null);
+
+  const sessionTraceCalls = chosen?.traceCalls?.length || chosen?.stepCount || 0;
+  const sessionErrorCalls = (chosen?.traceErrors || []).filter(e => !/cancel/i.test(e.errorType)).length;
+  const sessionBackgroundCalls = chosen?.traceCalls?.length
+    ? chosen.traceCalls.filter((c) => !c.isError && c.callKind !== 'main').length
+    : 0;
+
+  // The client may know the billing total before the chat or its first step is on disk.
+  const confirmedPoints = lsPoints.exactBySession[chosen?.id || requestedSessionId];
+  const confirmedSessionCount = Object.keys(lsPoints.exactBySession).length;
+  const sessionOverview = {
+    activeModel: chosen?.activeModel || (requestedSessionId ? '' : envData.defaultModel) || 'N/A',
+    modelLabel: chosen?.modelLabel || '',
+    customModel: Boolean(chosen?.customModel),
+    lastTokPerSec: chosen?.lastTokPerSec || 0,
+    sessionAvgTokPerSec: chosen?.avgTokPerSec || 0,
+    lastTtfbMs: chosen?.lastTtfbMs ?? null,
+    avgTtfbMs: chosen?.avgTtfbMs ?? null,
+    lastDurationMs: chosen?.lastDurationMs || 0,
+    contextTokens: contextBreakdown.total || chosen?.contextTokens || 0,
+    tokenLimit: contextBreakdown.limit || chosen?.tokenLimit || 0,
+    contextPct: contextBreakdown.pct ?? chosen?.contextPct ?? 0,
+    compactLimitTokens: contextBreakdown.compactLimitTokens || 0,
+    compactLimitPct: contextBreakdown.compactLimitPct,
+    remainingToCompactTokens: contextBreakdown.remainingToCompactTokens,
+    sessionTokens: chosen?.totalTokens || 0,
+    sessionPromptTokens: chosen?.promptTokens || 0,
+    sessionCompletionTokens: chosen?.completionTokens || 0,
+    sessionCachedTokens: chosen?.cachedTokens || 0,
+    sessionCacheReported: chosen?.cacheReported || false,
+    sessionCacheHitPct: chosen?.cacheHitPct ?? null,
+    sessionReasoningTokens: chosen?.reasoningTokens || 0,
+    sessionTurns: chosen?.turnCount || 0,
+    sessionSteps: chosen?.stepCount || 0,
+    sessionTraceCalls,
+    sessionErrorCalls,
+    sessionBackgroundCalls,
+    sessionToolCalls: chosen?.toolCallCount || 0,
+    sessionPoints: chosen?.points ?? (Number.isFinite(confirmedPoints) ? confirmedPoints : 0),
+    sessionPointsExact: Number.isFinite(confirmedPoints),
+    sessionPointsCached: Number.isFinite(confirmedPoints) && !hostExactPoints,
+    availablePoints: lsPoints.availablePoints,
+    enterpriseTopupPoints: lsPoints.enterpriseTopupPoints ?? null,
+    totalTrackedPoints: lsPoints.totalTrackedPoints || 0,
+    confirmedSessionCount,
+    sessionBackgroundTokens: insights?.backgroundTokens ?? null,
+    traceSource: chosen?.traceSource || 'none',
+  };
+  if (pillOnly) {
+    return {
+      generatedAt: nowMs,
+      overview: { ...sessionOverview, ...badgeRange(base, index, chosen, validRange, nowMs) },
+      contextBreakdown,
+      selectedSession: chosen ? {
+        title: chosen.title, workspaceName: chosen.workspaceName,
+        steps: lastStep ? [{completionTokens: lastStep.completionTokens}] : [],
+      } : null,
+    };
+  }
   const startMs = resolveRangeStartMs(validRange, nowMs);
   const analytics = includeAnalytics ? rangeInsights(sessions, startMs, nowMs, dayKey) : undefined;
   const dailyMap = new Map();
@@ -1989,10 +2274,7 @@ export function buildDashboardSnapshot({
         rangeTtfbSum += st.ttfbMs;
         rangeTtfbCount += 1;
       }
-      const genMs =
-        typeof st.ttfbMs === 'number' && st.ttfbMs > 0 && st.durationMs > st.ttfbMs
-          ? st.durationMs - st.ttfbMs
-          : st.durationMs;
+      const genMs = generationMs(st);
       if (genMs > 0 && st.completionTokens > 0) {
         rangeSpeedTokens += st.completionTokens;
         rangeSpeedMs += genMs;
@@ -2216,17 +2498,6 @@ export function buildDashboardSnapshot({
     .sort((a, b) => b.count - a.count || b.avgDurationMs - a.avgDurationMs)
     .slice(0, 20);
 
-  const lastStep = chosen && chosen.steps.length ? chosen.steps[chosen.steps.length - 1] : null;
-  const contextBreakdown = chosen
-    ? buildContextBreakdown(
-        lastStep,
-        chosen.latestMainTraceCall,
-        chosen.fingerprint,
-        chosen.traceMeta,
-        chosen.tokenLimit,
-      )
-    : buildContextBreakdown(null);
-
   const rangeAvgTokPerSec =
     rangeSpeedMs > 0 && rangeSpeedTokens > 0
       ? Number((rangeSpeedTokens / (rangeSpeedMs / 1000)).toFixed(1))
@@ -2238,21 +2509,12 @@ export function buildDashboardSnapshot({
   );
   const rangeAvgTtfbMs = rangeTtfbCount > 0 ? Math.round(rangeTtfbSum / rangeTtfbCount) : null;
 
-  const sessionTraceCalls = chosen?.traceCalls?.length || chosen?.stepCount || 0;
-  const sessionErrorCalls = (chosen?.traceErrors || []).filter(e => !/cancel/i.test(e.errorType)).length;
-  const sessionBackgroundCalls = chosen?.traceCalls?.length
-    ? chosen.traceCalls.filter((c) => !c.isError && c.callKind !== 'main').length
-    : 0;
-
   const query = String(search || '').trim().slice(0, 96).toLowerCase();
   const contains = text => String(text || '').toLowerCase().includes(query);
   const matches = !query ? [] : sessions.filter(s =>
     contains(s.title) || contains(s.cwd) || s.turnsList.some(t => contains(t.promptPreview)) ||
     s.activity?.files.some(revs => revs.some(f => contains(f.name)))
   ).slice(0, 30).map(({ id, title, workspaceName, totalTokens }) => ({ id, title, workspaceName, totalTokens }));
-  // The client may know the billing total before the chat or its first step is on disk.
-  const confirmedPoints = lsPoints.exactBySession[chosen?.id || requestedSessionId];
-  const confirmedSessionCount = Object.keys(lsPoints.exactBySession).length;
   const diagnostics = {
     sources: [
       {
@@ -2319,47 +2581,13 @@ export function buildDashboardSnapshot({
     requestedSessionId,
     sessionFound: Boolean(chosen),
     overview: {
-      activeModel: chosen?.activeModel || (requestedSessionId ? '' : envData.defaultModel) || 'N/A',
-      modelLabel: chosen?.modelLabel || '',
-      customModel: Boolean(chosen?.customModel),
-      lastTokPerSec: chosen?.lastTokPerSec || 0,
-      sessionAvgTokPerSec: chosen?.avgTokPerSec || 0,
+      ...sessionOverview,
       rangeAvgTokPerSec,
-      lastTtfbMs: chosen?.lastTtfbMs ?? null,
-      avgTtfbMs: chosen?.avgTtfbMs ?? null,
-      lastDurationMs: chosen?.lastDurationMs || 0,
       slowestStepMs,
-      contextTokens: contextBreakdown.total || chosen?.contextTokens || 0,
-      tokenLimit: contextBreakdown.limit || chosen?.tokenLimit || 0,
-      contextPct: contextBreakdown.pct ?? chosen?.contextPct ?? 0,
-      compactLimitTokens: contextBreakdown.compactLimitTokens || 0,
-      compactLimitPct: contextBreakdown.compactLimitPct,
-      remainingToCompactTokens: contextBreakdown.remainingToCompactTokens,
-      sessionTokens: chosen?.totalTokens || 0,
-      sessionPromptTokens: chosen?.promptTokens || 0,
-      sessionCompletionTokens: chosen?.completionTokens || 0,
-      sessionCachedTokens: chosen?.cachedTokens || 0,
-      sessionCacheReported: chosen?.cacheReported || false,
-      sessionCacheHitPct: chosen?.cacheHitPct ?? null,
-      sessionReasoningTokens: chosen?.reasoningTokens || 0,
-      sessionTurns: chosen?.turnCount || 0,
-      sessionSteps: chosen?.stepCount || 0,
-      sessionTraceCalls,
-      sessionErrorCalls,
-      sessionBackgroundCalls,
-      sessionToolCalls: chosen?.toolCallCount || 0,
-      sessionPoints: chosen?.points ?? (Number.isFinite(confirmedPoints) ? confirmedPoints : 0),
-      sessionPointsExact: Number.isFinite(confirmedPoints),
-      sessionPointsCached: Number.isFinite(confirmedPoints) && !hostExactPoints,
-      availablePoints: lsPoints.availablePoints,
-      enterpriseTopupPoints: lsPoints.enterpriseTopupPoints ?? null,
-      totalTrackedPoints: lsPoints.totalTrackedPoints || 0,
-      confirmedSessionCount,
       rangePoints: +rangePoints.toFixed(2), rangeConfirmed: +rangeConfirmed.toFixed(2), rangePointsKnown,
-      rangeAvgTtfbMs, sessionBackgroundTokens: insights?.backgroundTokens ?? null,
+      rangeAvgTtfbMs,
       sessionMainCalls: insights?.mainCalls || 0,
       lastTurnMs: chosen?.turnsList.at(-1)?.durationMs || null,
-      traceSource: chosen?.traceSource || 'none',
       rangePromptTokens,
       rangeCompletionTokens,
       rangeTotalTokens,

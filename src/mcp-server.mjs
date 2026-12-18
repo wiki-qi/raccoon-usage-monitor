@@ -151,6 +151,7 @@ export const TOOL_DEFINITIONS = [
           type: 'string',
         },
         search: { type: 'string', maxLength: 96 },
+        ifRevision: { type: 'string', maxLength: 24 },
         liveTurns: {
           type: 'array',
           items: { type: 'object' },
@@ -333,6 +334,7 @@ export function handleJsonRpcMessage(msg, options = {}) {
     try {
       const fromApp = toolName === 'usage_monitor_refresh' || toolName === 'get_usage_pill';
       const snapshot = buildDashboardSnapshot({
+        pillOnly: toolName === 'get_usage_pill',
         includeAnalytics: toolName === 'usage_monitor_refresh',
         search: toolName === 'usage_monitor_refresh' ? args.search : '',
         range: typeof args.range === 'string' ? args.range : '7d',
@@ -531,6 +533,11 @@ export function handleJsonRpcMessage(msg, options = {}) {
         };
       }
 
+      if (toolName === 'usage_monitor_refresh' && snapshot.revision && args.ifRevision === snapshot.revision) {
+        return { jsonrpc:'2.0', id, result:{content:[], structuredContent:{
+          unchanged:true, revision:snapshot.revision, generatedAt:snapshot.generatedAt,
+        }}};
+      }
       const summaryText = formatSummaryMarkdown(snapshot);
       if (toolName === 'get_usage_summary' || toolName === 'open_usage_monitor') {
         return {

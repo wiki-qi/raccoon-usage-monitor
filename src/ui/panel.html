@@ -954,6 +954,7 @@
           <div id="summaryToolsChips" class="chips"></div>
         </div>
       </div>
+      <button id="moreRows" class="pill" type="button" hidden>加载更多</button>
     </section>
 
     <section id="pane-control" class="pane">
@@ -976,7 +977,8 @@
           </div>
           <div id="pollPills" class="pills">
             <button class="pill" data-poll="0" type="button">关闭</button>
-            <button class="pill active" data-poll="5000" type="button">5s</button>
+            <button class="pill active" data-poll="-1" type="button" title="活跃 3 秒，空闲 15 秒，统计 30 秒">自动</button>
+            <button class="pill" data-poll="5000" type="button">5s</button>
             <button class="pill" data-poll="15000" type="button">15s</button>
             <button class="pill" data-poll="30000" type="button">30s</button>
           </div>
@@ -1037,7 +1039,8 @@
     summaryMetric: 'context',
     expandedTurns: new Set(),
     expandedCalls: new Set(),
-    pollMs: 5000,
+    pollMs: -1, activeUntil: 0,
+    rowLimit: 40,
     sessionId: '',
     snapshot: null,
     loading: false,
@@ -1097,13 +1100,7 @@
     } else if (msg.method === 'ui/notifications/tool-result') {
       const sc = msg.params?.structuredContent;
       if (sc?.requestPanelData) { refreshData(); return; }
-      if (sc && typeof sc === 'object' && sc.overview) {
-        state.snapshot = sc;
-        if (!state.sessionId && sc.selectedSession?.id) {
-          state.sessionId = sc.selectedSession.id;
-        }
-        render();
-      }
+      if (sc?.overview) acceptSnapshot(sc);
     }
   });
 
@@ -1186,6 +1183,30 @@
     return s.length > 20 ? s.slice(0, 19) + '…' : s;
   }
 
+  function acceptSnapshot(sc) {
+    const prior = state.snapshot;
+    if (prior && sc.revision && sc.revision === prior.revision) {
+      prior.generatedAt = sc.generatedAt;
+      document.getElementById('updatedFoot').textContent = '更新于 ' + fmtTime(sc.generatedAt);
+      document.getElementById('liveText').textContent = '监控中';
+    } else if (sc.overview) {
+      if (prior?.selectedSession?.id !== sc.selectedSession?.id) {
+        state.rowLimit = 40;
+        state.expandedTurns.clear();
+        state.expandedCalls.clear();
+      }
+      if (!prior || prior.overview.sessionTokens !== sc.overview.sessionTokens ||
+          prior.selectedSession?.updatedAt !== sc.selectedSession?.updatedAt) {
+        state.activeUntil = Date.now() + 15000;
+      }
+      state.snapshot = sc;
+      if (!state.sessionId && sc.selectedSession?.id) state.sessionId = sc.selectedSession.id;
+      renderTopBar(sc);
+      render();
+    }
+    resetPollTimer();
+  }
+
   async function refreshData() {
     if (state.loading) { state.again = true; return; }
     state.loading = true;
@@ -1196,24 +1217,21 @@
         name: 'usage_monitor_refresh',
         arguments: {
           range: state.range, search: state.search,
+          ...(state.snapshot?.revision ? { ifRevision: state.snapshot.revision } : {}),
           ...(state.sessionId ? { sessionId: state.sessionId } : {}),
         },
       });
       const sc = res?.structuredContent;
       if (state.again) return;
-      if (sc && sc.overview) {
-        state.snapshot = sc;
-        if (!state.sessionId && sc.selectedSession?.id) {
-          state.sessionId = sc.selectedSession.id;
-        }
-        render();
-      }
+      if (sc?.unchanged || sc?.overview) acceptSnapshot(sc);
+      else throw new Error('Invalid refresh response');
     } catch {
       document.getElementById('liveText').textContent = '刷新失败';
     } finally {
       state.loading = false;
       btn.classList.remove('spinning');
       if (state.again) { state.again = false; refreshData(); }
+      else resetPollTimer();
     }
   }
 
@@ -1618,6 +1636,7 @@
       }
     });
 
+    updateMoreRows(sorted.length);
     const tbody = document.getElementById('turnsTbody');
     if (!sorted.length) {
       tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无轮次记录</td></tr>';
@@ -1625,7 +1644,7 @@
     }
 
     tbody.innerHTML = sorted
-      .slice(0, 120)
+      .slice(0, state.rowLimit)
       .map((t) => {
         const isExp = state.expandedTurns.has(t.turn);
         const cache = fmtCache(t.cacheHitPct);
@@ -1794,6 +1813,7 @@
       }
     });
 
+    updateMoreRows(sorted.length);
     const tbody = document.getElementById('callsTbody');
     if (!sorted.length) {
       tbody.innerHTML = '<tr><td colspan="8" class="empty">没有匹配的底层调用记录</td></tr>';
@@ -1801,7 +1821,7 @@
     }
 
     tbody.innerHTML = sorted
-      .slice(0, 120)
+      .slice(0, state.rowLimit)
       .map((c, idx) => {
         const cid = c.callId || `${c.turn}:${c.step}:${idx}`;
         const isExp = state.expandedCalls.has(cid);
@@ -1886,6 +1906,7 @@
       }
     });
 
+    updateMoreRows(sorted.length);
     const tbody = document.getElementById('toolsTbody');
     if (!sorted.length) {
       tbody.innerHTML = '<tr><td colspan="5" class="empty">本会话暂无工具调用记录</td></tr>';
@@ -1893,7 +1914,7 @@
     }
 
     tbody.innerHTML = sorted
-      .slice(0, 120)
+      .slice(0, state.rowLimit)
       .map((t) => {
         const cleanName = String(t.toolName || 'unknown').replace(/^mcp__/, '');
         const sourceLabel = t.serverName || (t.isMcp ? 'MCP' : '内置');
@@ -2019,12 +2040,25 @@
       : '<div class="ctrl-hint">本会话未调用工具或 Skill</div>';
   }
 
+  function updateMoreRows(total) {
+    const more = document.getElementById('moreRows');
+    more.hidden = total <= state.rowLimit;
+    more.textContent = '加载更多（' + Math.min(total, state.rowLimit) + ' / ' + total + '）';
+  }
+
+  document.getElementById('moreRows').addEventListener('click', () => {
+    state.rowLimit += 40;
+    render();
+  });
+
   function renderStepsTab(snap) {
     renderStepsSubHeader(snap);
-    renderTurnsSubView(snap);
-    renderCallsSubView(snap);
-    renderToolsSubView(snap);
-    renderSummarySubView(snap);
+    switch (state.stepsSubTab) {
+      case 'turns': renderTurnNotes(snap); renderTurnsSubView(snap); break;
+      case 'calls': renderCallsSubView(snap); break;
+      case 'tools': renderToolsSubView(snap); break;
+      case 'summary': updateMoreRows(0); renderWork(snap); renderSummarySubView(snap); break;
+    }
   }
 
   function renderControl(snap) {
@@ -2098,8 +2132,6 @@
     const x = sess?.insights;
     const box = document.getElementById('insightCard');
     box.hidden = !x;
-    const tasks = document.getElementById('childTasks');
-    tasks.hidden = !x?.children.length;
     const notes = document.getElementById('sessionNotes');
     notes.innerHTML = '';
     if (!x) return;
@@ -2114,11 +2146,6 @@
       <span><i class="dot-key" style="background:var(--amber)"></i>后台 ${bg == null ? '未采集' : o.sessionBackgroundCalls + ' 次 · ' + fmtTok(bg)}</span></div>
       ${x.background.length ? `<div class="ins-caption">${x.background.map(r=>esc(r.name)+' '+fmtTok(r.tokens)).join('　')}</div>` : ''}
       <div class="ins-divider"></div>${timing(sess.turns[0]) || '<span class="ins-caption">等待本轮耗时</span>'}`;
-    if (x.children.length) {
-      tasks.innerHTML = `<div class="ins-line"><b>子任务 · ${x.children.length} 个</b><span>${fmtTok(x.childTokens)} Token · 单独统计</span></div>` +
-        x.children.map((c,i) => `<button class="list-link" data-session="${esc(c.id)}"><span>第 ${Number(c.turn)||'—'} 轮 · 子任务 ${i+1}</span>
-          <span>${c.calls} 次模型 · ${c.tools} 次工具 · ${esc(c.reason || '未记录状态')}</span><b>${fmtTok(c.tokens)} ›</b></button>`).join('');
-    }
     const payload = sess.traceCalls.find(c => c.callKind === 'main' && c.bodyBytes);
     const b = sess.latestRequestBudget || sess.steps.find(s => s.budget)?.budget || payload;
     const lines = [
@@ -2130,9 +2157,28 @@
       ...x.compactions.slice(-4).map(c => '第 ' + c.turn + ' 轮压缩 · ' + (c.mode || '未完成') + ' · ' + fmtTok(c.before) + ' → ' + (c.after == null ? '—' : fmtTok(c.after))),
     ].filter(Boolean);
     notes.innerHTML = lines.map(l => '<div class="ins-caption">' + esc(l) + '</div>').join('');
+  }
+
+  function renderTurnNotes({selectedSession: sess}) {
+    const x = sess?.insights;
+    const tasks = document.getElementById('childTasks');
+    tasks.hidden = !x?.children.length;
+    document.getElementById('dropList').innerHTML = '';
+    if (!x) return;
+    if (x.children.length) {
+      tasks.innerHTML = `<div class="ins-line"><b>子任务 · ${x.children.length} 个</b><span>${fmtTok(x.childTokens)} Token · 单独统计</span></div>` +
+        x.children.map((c,i) => `<button class="list-link" data-session="${esc(c.id)}"><span>第 ${Number(c.turn)||'—'} 轮 · 子任务 ${i+1}</span>
+          <span>${c.calls} 次模型 · ${c.tools} 次工具 · ${esc(c.reason || '未记录状态')}</span><b>${fmtTok(c.tokens)} ›</b></button>`).join('');
+    }
     const drops = sess.turns.flatMap(t => t.steps.filter(s => s.cacheDrop)).slice(0,4);
     document.getElementById('dropList').innerHTML = drops.map(s =>
       `<div class="ins-caption"><b class="val-amber">第 ${s.turn} 轮 S${s.step} · 命中率下降 ${s.cacheDrop.points} 个百分点</b>　${esc(s.cacheDrop.signals.join('、') || '原因待确认')}</div>`).join('');
+  }
+
+  function renderWork({selectedSession: sess}) {
+    const x = sess?.insights;
+    document.getElementById('workList').innerHTML = '';
+    if (!x) return;
     document.getElementById('workList').innerHTML = `
       <div class="ins-line"><b>文件与修改</b><span>${x.files.length} 份文件 · 新增 / 修改 / 删除 ${x.changes.join(' / ')}</span></div>
       ${x.files.slice(-12).reverse().map(f=>`<div class="ins-line"><span class="cut" title="${esc(f.name)}">${esc(f.name)}</span><span>${f.revisions} 版 · ${(f.size/1024).toFixed(1)} KB</span></div>`).join('')}
@@ -2191,30 +2237,33 @@
   function render() {
     const snap = state.snapshot;
     if (!snap) return;
-    document.getElementById('foundSessions').innerHTML = !state.search ? '' :
-      (snap.matches || []).map(s => `<button class="list-link" data-session="${esc(s.id)}"><span class="cut">${esc(s.title || s.workspaceName || s.id)}</span><b>${fmtTok(s.totalTokens)} ›</b></button>`).join('') || '<div class="ins-caption">没有匹配的会话</div>';
-    document.getElementById('dropList').innerHTML = '';
-    document.getElementById('workList').innerHTML = '';
-    renderInsights(snap);
-    renderAnalytics(snap);
-    renderTopBar(snap);
-    renderRealtime(snap);
-    renderStats(snap);
-    renderStepsTab(snap);
-    renderControl(snap);
+    switch (state.tab) {
+      case 'realtime': renderInsights(snap); renderRealtime(snap); break;
+      case 'stats': renderAnalytics(snap); renderStats(snap); break;
+      case 'steps': renderStepsTab(snap); break;
+      case 'control':
+        document.getElementById('foundSessions').innerHTML = !state.search ? '' :
+          (snap.matches || []).map(s => `<button class="list-link" data-session="${esc(s.id)}"><span class="cut">${esc(s.title || s.workspaceName || s.id)}</span><b>${fmtTok(s.totalTokens)} ›</b></button>`).join('') || '<div class="ins-caption">没有匹配的会话</div>';
+        renderControl(snap);
+        break;
+    }
   }
 
   function resetPollTimer() {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    if (state.pollMs > 0) {
-      pollTimer = setInterval(() => {
-        refreshData();
-      }, state.pollMs);
-    }
+    clearTimeout(pollTimer);
+    if (document.hidden || state.pollMs === 0 || state.loading) return;
+    const adaptive = state.tab === 'stats' ? 30000 : Date.now() < state.activeUntil ? 3000 : 15000;
+    pollTimer = setTimeout(() => {
+      if (document.hidden) return;
+      if (window.getSelection()?.isCollapsed === false) resetPollTimer();
+      else refreshData();
+    }, state.pollMs > 0 ? state.pollMs : adaptive);
   }
+
+  document.addEventListener('visibilitychange', () => {
+    resetPollTimer();
+    if (!document.hidden && state.pollMs !== 0 && !state.loading) refreshData();
+  });
 
   async function copyText(text, successMsg) {
     if (!text) return;
@@ -2296,6 +2345,8 @@
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.tab = btn.dataset.tab;
+      resetPollTimer();
+      render();
       document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
       document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${state.tab}`));
     });
@@ -2329,12 +2380,14 @@
   document.querySelectorAll('#stepsSubTabs .pill').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.stepsSubTab = btn.dataset.subtab;
+      state.rowLimit = 40;
       render();
     });
   });
 
   document.getElementById('stepsModelFilter').addEventListener('change', (e) => {
     state.stepModelFilter = e.target.value || '__all__';
+    state.rowLimit = 40;
     render();
   });
 
@@ -2431,11 +2484,13 @@
     const btn = e.target.closest('[data-filter]');
     if (!btn) return;
     state.stepFilter = btn.dataset.filter;
+    state.rowLimit = 40;
     render();
   });
 
   document.getElementById('stepSearch').addEventListener('input', (e) => {
     state.stepQuery = e.target.value;
+    state.rowLimit = 40;
     render();
   });
 
@@ -2514,7 +2569,7 @@
     try {
       const initRes = await rpcRequest('ui/initialize', {
         protocolVersion: PROTOCOL_VERSION,
-        appInfo: { name: 'Raccoon Usage Monitor', version: '1.7.0' },
+        appInfo: { name: 'Raccoon Usage Monitor', version: '1.8.0' },
         appCapabilities: { availableDisplayModes: ['inline'] },
       });
       if (initRes?.hostContext?.theme) {

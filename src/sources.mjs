@@ -5,6 +5,7 @@
  */
 
 import fs from 'node:fs';
+import { signature, fileSignature, remember, saveIndex, scanJsonl, readPreviews } from './telemetry-cache.mjs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +19,18 @@ try {
 }
 
 const traceFileCache = new Map();
+const fileCache = new Map();
+
+function cachedFile(file, load) {
+  if (!file) return load(file);
+  const sig = fileSignature(file);
+  const key = load.name + ':' + file;
+  const prior = fileCache.get(key);
+  if (sig !== '-' && prior?.sig === sig) return prior.value;
+  const value = load(file);
+  if (sig !== '-') remember(fileCache, key, {sig, value}, 16);
+  return value;
+}
 const traceArchiveMemoryCache = new Map();
 const chatDbCache = new Map();
 
@@ -193,14 +206,30 @@ export function resolveTelemetryRoots({
     memoryDbPath,
     // The legacy archive could contain records from other desktop profiles.
     traceArchivePath: resolvedDataDir ? path.join(resolvedDataDir, 'trace-archive-v2.json') : '',
+    badgeIndexPath: resolvedDataDir ? path.join(resolvedDataDir, 'badge-index-v1.json') : '',
+    chatIndexPath: resolvedDataDir ? path.join(resolvedDataDir, 'chat-index-v1.json') : '',
+    permanentIndexPath: resolvedDataDir ? path.join(resolvedDataDir, 'permanent-index-v1.json') : '',
     pointsLedgerPath: resolvedDataDir ? path.join(resolvedDataDir, 'points-ledger.json') : '',
   };
 }
 
-/**
- * Source 1: Read-only SQLite reader for `local-chat.sqlite3`.
- */
-export function readLocalChatDb(dbPath) {
+// Only derived assistant telemetry lives on disk. Rejoin user previews and
+// session metadata from SQLite. A changed DB or WAL invalidates the whole index.
+function readChatMetrics(file, sig) {
+  if (!file || !sig) return null;
+  try {
+    const index = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (index.version === 1 && index.sig === sig && Array.isArray(index.rows) &&
+        index.rows.every(r => Array.isArray(r.turns) && Array.isArray(r.activity?.skills) &&
+          Array.isArray(r.activity.files) && Array.isArray(r.activity.changes))) {
+      return new Map(index.rows.map(row => [row.id, row]));
+    }
+  } catch { /* Optional cache. */ }
+  return null;
+}
+
+/** Read-only SQLite reader for local-chat.sqlite3. */
+export function readLocalChatDb(dbPath, indexPath = '') {
   const empty = {
     exists: Boolean(dbPath && fs.existsSync(dbPath)),
     sqliteSupported: hasSqliteSupport(),
@@ -217,7 +246,7 @@ export function readLocalChatDb(dbPath) {
     const st = fs.statSync(dbPath);
     const walPath = `${dbPath}-wal`;
     const walSt = fs.existsSync(walPath) ? fs.statSync(walPath) : null;
-    sig = `${st.mtimeMs}:${st.size}:${walSt ? `${walSt.mtimeMs}:${walSt.size}` : '0'}`;
+    sig = signature(st) + '/' + signature(walSt);
     const cached = chatDbCache.get(dbPath);
     if (cached && cached.sig === sig) {
       return cached.data;
@@ -239,14 +268,17 @@ export function readLocalChatDb(dbPath) {
       )
       .all();
 
+    const metrics = readChatMetrics(indexPath, sig);
+    const nextMetrics = [];
     const msgRows = db
       .prepare(
-        `SELECT id, session_id, seq, role, type, turn_id, created_at_ms, updated_at_ms, payload_json
+        `SELECT id, session_id, seq, role, type, turn_id, created_at_ms, updated_at_ms,
+                CASE WHEN role = 'user' OR ? = 0 THEN payload_json END AS payload_json
          FROM messages
          WHERE active = 1 AND role IN ('user', 'assistant')
          ORDER BY session_id ASC, seq ASC, id ASC`,
       )
-      .all();
+      .iterate(metrics ? 1 : 0);
 
     const msgsBySession = new Map();
     for (const m of msgRows) {
@@ -278,6 +310,7 @@ export function readLocalChatDb(dbPath) {
       const routingMode = String(mb.routingMode || '');
 
       const rawMsgs = msgsBySession.get(row.id) || [];
+      const prior = metrics?.get(row.id);
       const userByTurn = new Map();
       const invocations = new Map();
       const artifacts = new Map();
@@ -287,7 +320,7 @@ export function readLocalChatDb(dbPath) {
       let turnIndex = 0;
 
       for (const m of rawMsgs) {
-        const mp = safeJsonParse(m.payload_json, {}) || {};
+        const mp = m.payload_json ? safeJsonParse(m.payload_json, {}) || {} : {};
         if (m.role === 'user') {
           const preview = extractTextPreview(mp.content);
           if (preview) {
@@ -298,6 +331,13 @@ export function readLocalChatDb(dbPath) {
         }
         if (m.role !== 'assistant') continue;
         turnIndex += 1;
+        const promptPreview = (m.turn_id && userByTurn.get(m.turn_id)) || lastUserPrompt || '';
+        if (metrics) {
+          const cached = prior?.turns[turnIndex-1];
+          if (!cached || cached.turn !== turnIndex) throw new Error('Stale message index');
+          turns.push({ ...cached, promptPreview });
+          continue;
+        }
         const c = mp.content && typeof mp.content === 'object' ? mp.content : {};
         const stages = Array.isArray(c.stages) ? c.stages : [];
 
@@ -374,7 +414,7 @@ export function readLocalChatDb(dbPath) {
         turns.push({
           turn: turnIndex,
           turnId: String(m.turn_id || mp.turn_id || ''),
-          promptPreview: (m.turn_id && userByTurn.get(m.turn_id)) || lastUserPrompt || '',
+          promptPreview,
           startedAtMs,
           timestampMs: updatedAtMs || startedAtMs,
           durationMs,
@@ -392,6 +432,13 @@ export function readLocalChatDb(dbPath) {
         });
       }
 
+      const activity = prior?.activity || {
+        skills: [...invocations.values()], changes: [...changes.values()],
+        files: [...artifacts.values()].map(f => [...f.revisions.values()]),
+      };
+      if (!metrics && indexPath) {
+        nextMetrics.push({ id:row.id, activity, turns:turns.map(({promptPreview, ...rest}) => rest) });
+      }
       return {
         id: String(row.id),
         title: String(row.title || ''),
@@ -405,10 +452,7 @@ export function readLocalChatDb(dbPath) {
         lastChattedAtMs: Number(row.last_chatted_at_ms || row.updated_at_ms || 0),
         userMessageCount: Number(row.user_message_count || 0),
         assistantMessageCount: Number(row.assistant_message_count || 0),
-        activity: {
-          skills: [...invocations.values()], changes: [...changes.values()],
-          files: [...artifacts.values()].map(f => [...f.revisions.values()]),
-        },
+        activity,
         model,
         modelLabel,
         customModel: mb.source === 'profile' && typeof mb.profileId === 'string' &&
@@ -426,12 +470,17 @@ export function readLocalChatDb(dbPath) {
       sessions,
       error: null,
     };
+    if (!metrics && indexPath && sig &&
+        sig === fileSignature(dbPath) + '/' + fileSignature(dbPath + '-wal')) {
+      saveIndex(indexPath, {version:1, sig, rows:nextMetrics});
+    }
     if (sig) {
       if (chatDbCache.size > 16) chatDbCache.clear();
       chatDbCache.set(dbPath, { sig, data: result });
     }
     return result;
   } catch (err) {
+    if (indexPath && err.message === 'Stale message index') return readLocalChatDb(dbPath);
     return {
       exists: true,
       sqliteSupported: true,
@@ -472,11 +521,18 @@ export function parseTraceFile(filePath, stemSessionId = '') {
   } catch {
     return null;
   }
+  const sig = signature(st);
   const cached = traceFileCache.get(filePath);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    return cached.trace;
-  }
+  if (cached?.sig === sig && cached.trace.stemId === stemSessionId) return cached.trace;
+  try {
+    const trace = scanJsonl(filePath, st, () => traceParser(filePath, stemSessionId));
+    traceFileCache.set(filePath, {sig, trace});
+    return trace;
+  } catch { return null; }
+}
 
+function traceParser(filePath, stemSessionId) {
+  const previewRefs = Object.create(null);
   let meta = {
     sessionId: stemSessionId,
     acpSessionId: stemSessionId,
@@ -499,16 +555,15 @@ export function parseTraceFile(filePath, stemSessionId = '') {
   let minTs = 0;
   let maxTs = 0;
 
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const reqs = new Map();
-    const payloads = new Map();
-    const inFlight = new Map();
-    const recorded = new Set();
-    const pendingTools = new Map();
-    const knownMcpTools = new Set();
+  const reqs = new Map();
+  const payloads = new Map();
+  const inFlight = new Map();
+  const recorded = new Set();
+  const pendingTools = new Map();
+  const knownMcpTools = new Set();
 
-    for (const line of raw.split(/\r?\n/)) {
+  function consume(lines) {
+    for (const {line, offset, length} of lines) {
       if (!line) continue;
       const obj = safeJsonParse(line, null);
       if (!obj || typeof obj !== 'object') continue;
@@ -539,7 +594,10 @@ export function parseTraceFile(filePath, stemSessionId = '') {
 
       if (ev === 'turn.input' && obj.turn_id) {
         const preview = extractTextPreview(d.prompt ?? d.content ?? d.text ?? '');
-        if (preview) turnInputs.set(String(obj.turn_id), preview);
+        if (preview) {
+          turnInputs.set(String(obj.turn_id), preview);
+          previewRefs[String(obj.turn_id)] = [offset, length];
+        }
         continue;
       }
 
@@ -695,6 +753,8 @@ export function parseTraceFile(filePath, stemSessionId = '') {
         const t = d.timing || {};
         const req = reqs.get(cid) || {};
         const pl = payloads.get(cid) || {};
+        reqs.delete(cid);
+        payloads.delete(cid);
         const toolCallsArr = Array.isArray(d.tool_calls) ? d.tool_calls : [];
         const hasToolCalls = toolCallsArr.length > 0;
         const { callKind, callKindLabel } = classifyTraceCall(req.callKindRaw, req.streaming, hasToolCalls);
@@ -773,6 +833,8 @@ export function parseTraceFile(filePath, stemSessionId = '') {
         const t = d.timing || {};
         const req = reqs.get(cid) || {};
         const pl = payloads.get(cid) || {};
+        reqs.delete(cid);
+        payloads.delete(cid);
         const errorType = String(d.error_type || 'Error');
         const durationMs = Math.max(0, Number(t.duration_ms || 0));
 
@@ -828,10 +890,13 @@ export function parseTraceFile(filePath, stemSessionId = '') {
       }
     }
 
+  }
+
+  function snapshot(st) {
     const isMcpTool = (n) =>
       knownMcpTools.has(n) || /^mcp|^connector|__|^(web_search|web_extract)$/i.test(n);
 
-    for (const c of calls) {
+    const summaries = calls.map(c => {
       let mcpToolCount = 0;
       let toolsChars = 0;
       let nativeToolChars = 0;
@@ -845,14 +910,10 @@ export function parseTraceFile(filePath, stemSessionId = '') {
           nativeToolChars += spec.len;
         }
       }
-      c.mcpToolCount = mcpToolCount;
-      c.toolsChars = toolsChars;
-      c.nativeToolChars = nativeToolChars;
-      c.mcpToolChars = mcpToolChars;
-      delete c.toolSpecs;
-    }
+      const {toolSpecs, ...summary} = c;
+      return { ...summary, mcpToolCount, toolsChars, nativeToolChars, mcpToolChars };
+    });
 
-    meta.taskIds = Array.from(taskIdSet);
     const trace = {
       exists: true,
       filePath,
@@ -861,61 +922,45 @@ export function parseTraceFile(filePath, stemSessionId = '') {
       size: st.size,
       createdAtMs: minTs || st.birthtimeMs || st.mtimeMs,
       updatedAtMs: maxTs || st.mtimeMs,
-      meta,
-      calls,
-      toolCalls,
-      errors,
-      completionChecks,
+      meta: {...meta, taskIds: Array.from(taskIdSet)},
+      previewRefs: {...previewRefs},
+      calls: summaries,
+      toolCalls: toolCalls.slice(),
+      errors: errors.slice(),
+      completionChecks: completionChecks.slice(),
       routingCount,
-      routingEvents,
+      routingEvents: routingEvents.slice(),
       turnInputs: Object.fromEntries(turnInputs),
       turnEnds: Array.from(turnEnds.values()),
     };
 
-    if (traceFileCache.size > 200) {
-      const oldestKey = traceFileCache.keys().next().value;
-      if (oldestKey !== undefined) traceFileCache.delete(oldestKey);
-    }
-    traceFileCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, trace });
     return trace;
-  } catch {
-    return null;
   }
+  return { consume, snapshot };
 }
 
 function loadTraceArchive(archivePath) {
   if (!archivePath) return { version: 1, sessions: {} };
-  if (traceArchiveMemoryCache.has(archivePath)) {
-    return traceArchiveMemoryCache.get(archivePath);
-  }
+  const sig = fileSignature(archivePath);
+  const prior = traceArchiveMemoryCache.get(archivePath);
+  if (prior?.sig === sig) return prior.value;
   const empty = { version: 1, sessions: {} };
   if (!fs.existsSync(archivePath)) {
-    traceArchiveMemoryCache.set(archivePath, empty);
+    remember(traceArchiveMemoryCache, archivePath, {sig, value:empty}, 8);
     return empty;
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(archivePath, 'utf8'));
     if (parsed && typeof parsed === 'object' && parsed.sessions && typeof parsed.sessions === 'object') {
       const normalized = { version: 1, sessions: { ...parsed.sessions } };
-      traceArchiveMemoryCache.set(archivePath, normalized);
+      remember(traceArchiveMemoryCache, archivePath, {sig, value:normalized}, 8);
       return normalized;
     }
   } catch {
     // ignore corrupted archive
   }
-  traceArchiveMemoryCache.set(archivePath, empty);
+  remember(traceArchiveMemoryCache, archivePath, {sig, value:empty}, 8);
   return empty;
-}
-
-function saveTraceArchive(archivePath, archiveObj) {
-  if (!archivePath) return;
-  try {
-    fs.mkdirSync(path.dirname(archivePath), { recursive: true });
-    fs.writeFileSync(archivePath, JSON.stringify(archiveObj), 'utf8');
-    traceArchiveMemoryCache.set(archivePath, archiveObj);
-  } catch {
-    // ignore archive write error
-  }
 }
 
 /**
@@ -926,8 +971,12 @@ export function loadTracesAndSyncArchive(traceDirs, archivePath, nowMs = Date.no
   const archive = loadTraceArchive(archivePath);
   let archiveDirty = false;
 
+  const archivedFiles = new Map(Object.values(archive.sessions)
+    .filter(item => item?.fileSig && item.stemId)
+    .map(item => [item.stemId, item]));
   const liveByKey = new Map();
   const liveList = [];
+  const liveFiles = new Set();
 
   for (const dir of traceDirs || []) {
     let entries;
@@ -940,7 +989,19 @@ export function loadTracesAndSyncArchive(traceDirs, archivePath, nowMs = Date.no
       if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
       const stemId = entry.name.slice(0, -'.jsonl'.length);
       const fp = path.join(dir, entry.name);
-      const trace = parseTraceFile(fp, stemId);
+      liveFiles.add(fp);
+      const fileSig = fileSignature(fp);
+      const prior = archivedFiles.get(stemId);
+      let trace = traceFileCache.get(fp)?.sig === fileSig ? traceFileCache.get(fp).trace : null;
+      if (!trace && prior?.fileSig === fileSig && Array.isArray(prior.calls) && prior.meta) {
+        try {
+          const turnInputs = readPreviews(fp, prior.previewRefs,
+            d => extractTextPreview(d.prompt ?? d.content ?? d.text ?? ''));
+          trace = { ...prior, exists: true, filePath: fp, turnInputs };
+          traceFileCache.set(fp, {sig:fileSig, trace});
+        } catch { /* Rebuild from the source on a stale index. */ }
+      }
+      trace ??= parseTraceFile(fp, stemId);
       if (!trace) continue;
       liveList.push(trace);
 
@@ -958,9 +1019,10 @@ export function loadTracesAndSyncArchive(traceDirs, archivePath, nowMs = Date.no
       if (archivePath) {
         const archiveKey = trace.meta.acpSessionId || stemId;
         const existing = archive.sessions[archiveKey];
-        if (!existing || existing.mtimeMs !== trace.mtimeMs || existing.size !== trace.size) {
+        if (!existing || existing.fileSig !== fileSig) {
           // Persist privacy-safe structural trace telemetry only (never user prompts or reply text)
           archive.sessions[archiveKey] = {
+            fileSig, stemId, previewRefs: trace.previewRefs,
             mtimeMs: trace.mtimeMs,
             size: trace.size,
             archivedAtMs: nowMs,
@@ -981,8 +1043,14 @@ export function loadTracesAndSyncArchive(traceDirs, archivePath, nowMs = Date.no
     }
   }
 
+  // Sweep vanished files after scanning, rather than evicting the next
+  // file in directory order on each cache miss.
+  for (const file of traceFileCache.keys()) {
+    if (!liveFiles.has(file)) traceFileCache.delete(file);
+  }
   if (archiveDirty && archivePath) {
-    saveTraceArchive(archivePath, archive);
+    saveIndex(archivePath, archive);
+    remember(traceArchiveMemoryCache, archivePath, {sig:fileSignature(archivePath), value:archive}, 8);
   }
 
   const archivedByKey = new Map();
@@ -1089,7 +1157,7 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
     exactBySession: {},
     pointsBySession: {},
   };
-  const ledger = loadPointsLedger(ledgerPath);
+  const ledger = cachedFile(ledgerPath, loadPointsLedger);
   // Old ledgers have cumulative readings but no timestamps. Prefer a canonical
   // entry over its aliases until the host provides a fresh reading (including 0).
   const confirmed = new Map();
@@ -1160,30 +1228,9 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
     if (!files.length) return fromLedger();
 
     const newest = files[0];
-    const maxBytes = 4 * 1024 * 1024;
-    const rawText =
-      newest.size <= maxBytes ? fs.readFileSync(newest.full, 'latin1') : readTailText(newest.full, maxBytes);
-    if (!rawText) return fromLedger({ leveldbMtimeMs: newest.mtimeMs });
-
-    const events = [];
-    const sessRe =
-      /(?:office-desktop:local-task-snapshot:v1:|raccoon-desktop:conversation-thinking:)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
-    let m;
-    while ((m = sessRe.exec(rawText)) !== null) {
-      events.push({ offset: m.index, kind: 'snap', val: m[1] });
-    }
-    const ptsRe = /"available_points":(\d+)/g;
-    while ((m = ptsRe.exec(rawText)) !== null) {
-      events.push({ offset: m.index, kind: 'pts', val: Number(m[1]) });
-    }
-    events.sort((a, b) => a.offset - b.offset);
-
-    let enterpriseTopupPoints = null;
-    const topupRe = /"enterprise_topup_points":(\d+)/g;
-    while ((m = topupRe.exec(rawText)) !== null) {
-      enterpriseTopupPoints = Number(m[1]);
-    }
-
+    const parsed = cachedFile(newest.full, parseBalanceLog);
+    if (!parsed) return fromLedger({ leveldbMtimeMs: newest.mtimeMs });
+    const { events, enterpriseTopupPoints } = parsed;
     const sameActiveLog = ledger.activeLog && ledger.activeLog.name === newest.name;
     const archivedBySession = { ...ledger.archivedBySession };
     let seedBalance = null;
@@ -1255,6 +1302,33 @@ export function readLocalStoragePoints(leveldbDir, ledgerPath = '', hostExactPoi
   }
 }
 
+function parseBalanceLog(file) {
+  const maxBytes = 4 * 1024 * 1024;
+  const rawText =
+    fs.statSync(file).size <= maxBytes ? fs.readFileSync(file, 'latin1') : readTailText(file, maxBytes);
+  if (!rawText) return null;
+
+  const events = [];
+  const sessRe =
+    /(?:office-desktop:local-task-snapshot:v1:|raccoon-desktop:conversation-thinking:)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+  let m;
+  while ((m = sessRe.exec(rawText)) !== null) {
+    events.push({ offset: m.index, kind: 'snap', val: m[1] });
+  }
+  const ptsRe = /"available_points":(\d+)/g;
+  while ((m = ptsRe.exec(rawText)) !== null) {
+    events.push({ offset: m.index, kind: 'pts', val: Number(m[1]) });
+  }
+  events.sort((a, b) => a.offset - b.offset);
+
+  let enterpriseTopupPoints = null;
+  const topupRe = /"enterprise_topup_points":(\d+)/g;
+  while ((m = topupRe.exec(rawText)) !== null) {
+    enterpriseTopupPoints = Number(m[1]);
+  }
+  return {events, enterpriseTopupPoints};
+}
+
 function parseRoutingLogDict(routingStr) {
   if (!routingStr) return null;
   const head = routingStr.split("'candidates':")[0] || routingStr;
@@ -1285,6 +1359,10 @@ function parseRoutingLogDict(routingStr) {
  * Source 5: Parse tail of `logs/box-agent.log` for cache fingerprints, routing decisions & background counts.
  */
 export function readBoxAgentLog(logPath) {
+  return cachedFile(logPath, parseAgentLog);
+}
+
+function parseAgentLog(logPath) {
   const empty = {
     exists: Boolean(logPath && fs.existsSync(logPath)),
     fingerprintsBySession: new Map(),
